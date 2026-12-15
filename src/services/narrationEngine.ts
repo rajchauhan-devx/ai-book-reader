@@ -44,6 +44,7 @@ type NativeNarrationEngine = {
     text: string | null,
     preferNatural: boolean,
     voiceId?: string | null,
+    expression?: string | null,
   ): Promise<unknown>;
   cancel(): Promise<boolean>;
   unload(): Promise<boolean>;
@@ -152,21 +153,29 @@ export const narrationEngineService = {
     }
     return normalizeNarrationSnapshot(await nativeEngine.getStatus());
   },
-  async setMode(mode: PerformanceMode) {
-    await requireEngine().setPerformanceMode(mode);
+  async setMode(mode: PerformanceMode): Promise<PerformanceMode> {
+    const persisted = await requireEngine().setPerformanceMode(mode);
+    return modes.has(persisted as PerformanceMode)
+      ? (persisted as PerformanceMode)
+      : 'balanced';
   },
-  async test(preferNatural: boolean, text?: string, voiceId?: string) {
+  async test(preferNatural: boolean, text?: string, voiceId?: string, expression?: string) {
     const cleanText =
       typeof text === 'string' && text.trim().length > 0 ? text.trim() : '';
     const cleanVoiceId =
       typeof voiceId === 'string' && voiceId.trim().length > 0
         ? voiceId.trim()
         : 'af_heart';
+    const cleanExpr =
+      typeof expression === 'string' && expression.trim().length > 0
+        ? expression.trim()
+        : 'natural';
     return normalizeVoiceTestResult(
       await requireEngine().testVoice(
         cleanText,
         preferNatural,
         cleanVoiceId,
+        cleanExpr,
       ),
     );
   },

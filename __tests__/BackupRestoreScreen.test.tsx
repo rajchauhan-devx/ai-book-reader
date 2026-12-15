@@ -25,6 +25,10 @@ jest.mock('../src/components/Screen', () => ({
   Screen: ({ children }: { children: React.ReactNode }) => children,
 }));
 
+jest.mock('../src/state/LibraryProvider', () => ({
+  useLibrary: () => ({ refresh: jest.fn().mockResolvedValue(undefined) }),
+}));
+
 jest.mock('../src/services/storageBackup', () => ({
   storageBackupService: {
     getStorageBreakdown: jest.fn().mockResolvedValue({
@@ -36,12 +40,12 @@ jest.mock('../src/services/storageBackup', () => ({
       totalBytes: 50000000,
       books: [{ id: 'b-1', title: 'Test Book' }],
     }),
-    exportBackup: jest.fn().mockResolvedValue({
-      filePath: '/mock/backup.zip',
-      uri: 'file:///mock/backup.zip',
+    saveBackupToFile: jest.fn().mockResolvedValue({
+      uri: 'content://backup-provider/backup.zip',
       sizeBytes: 1024 * 1024 * 2,
       bookCount: 1,
     }),
+    chooseBackupFile: jest.fn().mockResolvedValue('content://backup-provider/backup.zip'),
     previewBackup: jest.fn().mockResolvedValue({
       version: 1,
       appVersion: '0.0.1',
@@ -82,7 +86,7 @@ describe('BackupRestoreScreen', () => {
     const textNodes = root.findAll(node => (node.type as any) === 'Text').map(node => node.props.children);
     const flattenedText = textNodes.flat(Infinity).join(' ');
 
-    expect(flattenedText).toContain('Private Backup & Restore');
+    expect(flattenedText).toContain('Google Drive backup');
     expect(flattenedText).toContain('Export backup');
     expect(flattenedText).toContain('Include speech audio');
     expect(flattenedText).toContain('Restore backup');
@@ -96,7 +100,7 @@ describe('BackupRestoreScreen', () => {
     });
 
     const exportButtons = renderer!.root.findAll(
-      node => node.props.label === 'Export private backup (.aireader.zip)',
+      node => node.props.label === 'Save backup file',
     );
     expect(exportButtons.length).toBe(1);
 
@@ -104,10 +108,10 @@ describe('BackupRestoreScreen', () => {
       exportButtons[0].props.onPress();
     });
 
-    expect(storageBackupService.exportBackup).toHaveBeenCalledWith(false);
+    expect(storageBackupService.saveBackupToFile).toHaveBeenCalledWith(false);
     expect(alertSpy).toHaveBeenCalledWith(
-      'Backup Created',
-      expect.stringContaining('Successfully exported 1 book(s)'),
+      'Backup saved',
+      expect.stringContaining('Saved 1 book(s)'),
     );
   });
 
@@ -117,24 +121,14 @@ describe('BackupRestoreScreen', () => {
       renderer = TestRenderer.create(<BackupRestoreScreen />);
     });
 
-    const textInput = renderer!.root.findByProps({
-      accessibilityLabel: 'Backup file path input',
-    });
-
-    act(() => {
-      textInput.props.onChangeText('/storage/emulated/0/Download/my-backup.zip');
-    });
-
-    const previewButton = renderer!.root.findByProps({
-      label: 'Preview backup contents',
-    });
+    const previewButton = renderer!.root.findByProps({ label: 'Choose backup file' });
 
     await act(async () => {
       previewButton.props.onPress();
     });
 
     expect(storageBackupService.previewBackup).toHaveBeenCalledWith(
-      '/storage/emulated/0/Download/my-backup.zip',
+      'content://backup-provider/backup.zip',
     );
 
     const textNodes = renderer!.root.findAll(node => (node.type as any) === 'Text').map(node => node.props.children);
@@ -142,5 +136,20 @@ describe('BackupRestoreScreen', () => {
     expect(flattenedText).toContain('Backup Verified');
     expect(flattenedText).toMatch(/Books in backup:\s*2/);
     expect(flattenedText).toMatch(/1\s+book\(s\) already exist in your library/);
+  });
+
+  it('restores only the selected and previewed file', async () => {
+    let renderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(<BackupRestoreScreen />);
+    });
+    const button = renderer!.root.findByProps({ label: 'Choose backup file' });
+    (storageBackupService.chooseBackupFile as jest.Mock).mockResolvedValueOnce(null);
+    await act(async () => button.props.onPress());
+    expect(storageBackupService.previewBackup).not.toHaveBeenCalled();
+    await act(async () => button.props.onPress());
+    const restore = renderer!.root.findByProps({ label: 'Confirm and restore' });
+    await act(async () => restore.props.onPress());
+    expect(storageBackupService.restoreBackup).toHaveBeenCalledWith('content://backup-provider/backup.zip', 'merge');
   });
 });

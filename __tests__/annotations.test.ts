@@ -6,6 +6,24 @@ describe('annotationsService', () => {
     jest.clearAllMocks();
   });
 
+  it('restores annotations with their original IDs and maps them to the matching local book', async () => {
+    const note = {
+      id: 'saved-note',
+      bookId: 'backup-book',
+      chapterId: 'chapter-1',
+      type: 'note',
+      note: 'Saved on another phone',
+      createdAt: '2026-09-04T10:00:00.000Z',
+    };
+    jest.mocked(AsyncStorage.getItem).mockResolvedValueOnce(null);
+    const map = {'backup-book': 'current-book'};
+    expect(await annotationsService.mergeBackup([note, note, {...note, id: 'orphan', bookId: 'missing'}], map)).toBe(1);
+    const stored = jest.mocked(AsyncStorage.setItem).mock.calls[0][1];
+    expect(JSON.parse(stored)).toMatchObject([{id: note.id, bookId: 'current-book', note: note.note, createdAt: note.createdAt}]);
+    jest.mocked(AsyncStorage.getItem).mockResolvedValueOnce(stored);
+    expect(await annotationsService.mergeBackup([note], map)).toBe(0);
+  });
+
   it('lists empty array when no annotations exist', async () => {
     jest.mocked(AsyncStorage.getItem).mockResolvedValueOnce(null);
     const result = await annotationsService.list();

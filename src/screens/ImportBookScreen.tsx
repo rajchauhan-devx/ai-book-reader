@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  Alert,
-  Modal,
+  ActivityIndicator,
+  KeyboardAvoidingView,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,749 +10,542 @@ import {
   View,
 } from 'react-native';
 import {
-  AlertCircle,
   BookOpen,
   Check,
-  CheckCircle2,
   FileText,
-  FolderPlus,
-  LockKeyhole,
+  Folder,
+  Headphones,
   Plus,
-  ScanText,
+  Sparkles,
   X,
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import type { RootStackParamList } from '../types/navigation';
-import type { BookSelection } from '../types/library';
-import { Screen } from '../components/Screen';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { AppButton } from '../components/AppButton';
 import { useAppTheme } from '../theme/ThemeProvider';
 import { radius, spacing, typography } from '../theme/tokens';
 import { useLibrary } from '../state/LibraryProvider';
 import { formatBookBytes } from '../services/bookLibrary';
+import type { RootStackParamList } from '../types/navigation';
+import type { BookSelection } from '../types/library';
 
-const formats = [
-  { icon: BookOpen, title: 'EPUB', subtitle: 'Best chapter structure' },
-  { icon: ScanText, title: 'PDF', subtitle: 'Text-based files' },
-  { icon: FileText, title: 'TXT', subtitle: 'Plain text books' },
-];
+function previewTitleFromSelection(name: string): string {
+  const stem = name
+    .replace(/\.(epub|pdf|txt)$/i, '')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s*\[[^[\]]{2,80}]\s*$/, '')
+    .replace(/^#\d+(?:\.\d+)?\s+/, '')
+    .trim();
+  const articleMatch = stem.match(/^(.+),\s+(The|An|A)$/i);
+  if (articleMatch) {
+    return `${articleMatch[2]} ${articleMatch[1]}`.trim();
+  }
+  return stem || name;
+}
 
 export function ImportBookScreen() {
   const { colors } = useAppTheme();
-  const navigation =
-    useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const [importedId, setImportedId] = useState<string>();
-  const [targetCategory, setTargetCategory] = useState<string>('Default');
-  const [categoryModalVisible, setCategoryModalVisible] = useState(false);
-  const [pendingSelection, setPendingSelection] =
-    useState<BookSelection | null>(null);
-  const [newCatName, setNewCatName] = useState('');
-  const [showCreateInput, setShowCreateInput] = useState(false);
-
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const {
-    error,
     books,
+    error,
     categories,
     addCategory,
-    selectedBook,
     importProgress,
     chooseBookSelection,
     importBookSelection,
     cancelImport,
     clearImportResult,
-    updateBookMetadata,
   } = useLibrary();
 
-  const busy =
-    importProgress.phase === 'choosing' ||
-    importProgress.phase === 'copying' ||
-    importProgress.phase === 'checking' ||
-    importProgress.phase === 'cancelling';
-  const copying =
-    importProgress.phase === 'copying' || importProgress.phase === 'checking';
-  const complete = importProgress.phase === 'complete';
-  const failed = importProgress.phase === 'failed';
-  const percent = Math.round(importProgress.progress * 100);
-  const cancelling = importProgress.phase === 'cancelling';
-  const knownProgress =
-    importProgress.totalBytes > 0 || importProgress.phase === 'checking';
+  const [file, setFile] = useState<BookSelection | null>(null);
+  const [category, setCategory] = useState('Default');
+  const [picking, setPicking] = useState(false);
+  const [importedId, setImportedId] = useState<string>();
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategory, setNewCategory] = useState('');
+  const [categoryError, setCategoryError] = useState(false);
 
-  const handleChooseFile = async () => {
-    setImportedId(undefined);
-    const selection = await chooseBookSelection();
-    if (selection) {
-      setPendingSelection(selection);
-      setTargetCategory('Default');
-      setShowCreateInput(false);
-      setNewCatName('');
-      setCategoryModalVisible(true);
-    }
-  };
+  const copying = ['copying', 'checking', 'cancelling'].includes(importProgress.phase);
+  const busy = picking || copying;
+  const complete = !!importedId && importProgress.phase === 'complete';
+  const copyPercent = Math.round(importProgress.progress * 100);
 
-  const handleConfirmCategoryAndImport = async () => {
-    if (!pendingSelection) return;
-    const cat = targetCategory.trim() || 'Default';
-    setCategoryModalVisible(false);
-    const book = await importBookSelection(pendingSelection, cat);
-    setImportedId(book?.id);
-    setPendingSelection(null);
-  };
+  const liveImportedBook = useMemo(
+    () => (importedId ? books.find(item => item.id === importedId) : undefined),
+    [books, importedId],
+  );
+  const isScanning =
+    complete &&
+    (liveImportedBook?.importState === 'queued' ||
+      liveImportedBook?.importState === 'parsing');
+  const isReady = complete && !!liveImportedBook?.parserVersion;
+  const scanPercent = Math.round(liveImportedBook?.preparationProgress ?? 0);
 
-  const handleCancelCategoryModal = () => {
-    setCategoryModalVisible(false);
-    setPendingSelection(null);
+  function dismiss() {
+    if (busy) return;
     clearImportResult();
-  };
+    navigation.goBack();
+  }
 
-  const handleCreateCategory = async () => {
-    const trimmed = newCatName.trim();
-    if (trimmed) {
-      await addCategory(trimmed);
-      setTargetCategory(trimmed);
-      setNewCatName('');
-      setShowCreateInput(false);
+  async function pickFile() {
+    setPicking(true);
+    clearImportResult();
+    try {
+      const selection = await chooseBookSelection();
+      if (selection) {
+        setFile(selection);
+        setImportedId(undefined);
+      }
+    } finally {
+      setPicking(false);
     }
-  };
+  }
+
+  async function addBook() {
+    if (!file || busy) return;
+    const book = await importBookSelection(file, category);
+    if (book) setImportedId(book.id);
+  }
+
+  async function createCategory() {
+    const label = newCategory.trim();
+    if (!label) return;
+    try {
+      await addCategory(label);
+      setCategory(label);
+      setNewCategory('');
+      setAddingCategory(false);
+      setCategoryError(false);
+    } catch {
+      setCategoryError(true);
+    }
+  }
+
+  const fileExtension = file?.name.split('.').pop()?.toUpperCase() || 'BOOK';
 
   return (
-    <Screen contentStyle={styles.content}>
-      {/* Aniyomi-Style Category Selection Modal */}
-      <Modal
-        visible={categoryModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={handleCancelCategoryModal}
+    <KeyboardAvoidingView behavior="height" style={styles.screen}>
+      <Pressable
+        accessibilityLabel="Dismiss import"
+        accessibilityRole="button"
+        onPress={dismiss}
+        style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlay }]}
+      />
+      <SafeAreaView
+        edges={['bottom']}
+        style={[styles.sheet, { backgroundColor: colors.surfaceElevated }]}
       >
-        <Pressable
-          style={styles.modalOverlay}
-          onPress={handleCancelCategoryModal}
+        <View style={[styles.handle, { backgroundColor: colors.inkMuted }]} />
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          bounces={false}
+          contentContainerStyle={styles.content}
         >
-          <Pressable
-            style={[
-              styles.categoryModalCard,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-            onPress={e => e.stopPropagation()}
-          >
-            <View style={styles.modalHeaderRow}>
-              <View
-                style={[
-                  styles.modalHeaderIcon,
-                  { backgroundColor: colors.brandSoft },
-                ]}
-              >
-                <FolderPlus size={20} color={colors.brand} />
-              </View>
-              <View style={styles.flex}>
-                <Text style={[styles.modalTitle, { color: colors.ink }]}>
-                  Add to Category
-                </Text>
-              </View>
+          <View style={styles.header}>
+            <View style={styles.headerCopy}>
+              <Text style={[typography.sectionTitle, { color: colors.ink }]}>
+                {isReady
+                  ? 'Book ready'
+                  : isScanning
+                  ? 'Scanning book'
+                  : 'Add a book'}
+              </Text>
+              <Text style={[typography.small, { color: colors.inkMuted }]}>
+                {isReady
+                  ? 'Chapters, text, and cover are prepared offline'
+                  : isScanning
+                  ? 'Extracting chapters and preparing offline text'
+                  : 'Private on-device import with automatic text scan'}
+              </Text>
             </View>
-
-            {pendingSelection?.name ? (
-              <View
-                style={[
-                  styles.bookNameBadge,
-                  { backgroundColor: colors.surfaceMuted },
-                ]}
-              >
-                <Text
-                  style={[styles.bookNameText, { color: colors.inkMuted }]}
-                  numberOfLines={2}
-                >
-                  {pendingSelection.name}
-                </Text>
-              </View>
-            ) : null}
-
-            <Text
-              style={[
-                styles.categoryPrompt,
-                { color: colors.ink, marginTop: spacing.xs },
-              ]}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close import"
+              accessibilityState={{ disabled: busy }}
+              disabled={busy}
+              onPress={dismiss}
+              style={styles.close}
             >
-              Select category for this book:
-            </Text>
+              <X size={22} color={colors.ink} />
+            </Pressable>
+          </View>
 
-            <ScrollView
-              style={styles.categoryListScroll}
-              showsVerticalScrollIndicator={false}
-            >
-              {categories.map(cat => {
-                const isSelected = targetCategory === cat;
-                return (
-                  <Pressable
-                    key={cat}
-                    accessibilityRole="radio"
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => setTargetCategory(cat)}
-                    style={[
-                      styles.categoryOptionRow,
-                      {
-                        backgroundColor: isSelected
-                          ? colors.brandSoft
-                          : 'transparent',
-                      },
-                    ]}
-                  >
-                    <View
-                      style={[
-                        styles.radioCircle,
-                        {
-                          borderColor: isSelected ? colors.brand : colors.border,
-                          backgroundColor: isSelected
-                            ? colors.brand
-                            : 'transparent',
-                        },
-                      ]}
-                    >
-                      {isSelected ? (
-                        <Check size={12} color={colors.white} strokeWidth={3} />
-                      ) : null}
-                    </View>
-                    <Text
-                      style={[
-                        styles.categoryOptionText,
-                        {
-                          color: isSelected ? colors.brand : colors.ink,
-                          fontWeight: isSelected ? '700' : '500',
-                        },
-                      ]}
-                    >
-                      {cat}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-
-            {showCreateInput ? (
-              <View style={styles.createCategoryInputRow}>
-                <TextInput
-                  autoFocus
-                  placeholder="Category name…"
-                  placeholderTextColor={colors.inkMuted}
-                  value={newCatName}
-                  onChangeText={setNewCatName}
-                  maxLength={40}
-                  onSubmitEditing={handleCreateCategory}
-                  style={[
-                    styles.createInput,
-                    {
-                      color: colors.ink,
-                      borderColor: colors.border,
-                      backgroundColor: colors.canvas,
-                    },
-                  ]}
-                />
-                <AppButton
-                  label="Add"
-                  disabled={!newCatName.trim()}
-                  onPress={handleCreateCategory}
-                  style={styles.addCategoryButton}
-                />
-                <Pressable
-                  onPress={() => setShowCreateInput(false)}
-                  style={styles.cancelCreateButton}
-                >
-                  <X size={18} color={colors.inkMuted} />
-                </Pressable>
-              </View>
-            ) : (
-              <Pressable
-                onPress={() => setShowCreateInput(true)}
-                style={styles.createRow}
-              >
-                <Plus size={16} color={colors.brand} />
-                <Text
-                  style={[
-                    styles.createRowText,
-                    { color: colors.brand },
-                  ]}
-                >
-                  Create new category
-                </Text>
-              </Pressable>
-            )}
-
-            <View style={styles.modalActions}>
-              <View style={styles.modalActionFlex}>
-                <AppButton
-                  label="Cancel"
-                  variant="ghost"
-                  fullWidth
-                  onPress={handleCancelCategoryModal}
-                />
-              </View>
-              <View style={styles.modalActionFlex}>
-                <AppButton
-                  label="Add to Library"
-                  fullWidth
-                  onPress={handleConfirmCategoryAndImport}
-                />
-              </View>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
-
-      <View style={styles.heading}>
-        <Text style={[styles.title, { color: colors.ink }]}>Import a book</Text>
-        <Text style={[styles.intro, { color: colors.inkMuted }]}>
-          Choose a file you own and save a private copy on this phone. EPUB, PDF
-          and TXT text preparation starts automatically after import. Open the
-          book to see progress and read.
-        </Text>
-      </View>
-
-      <View style={styles.formats}>
-        {formats.map(format => {
-          const Icon = format.icon;
-          return (
+          {!file ? (
             <View
-              key={format.title}
               style={[
-                styles.formatCard,
+                styles.dropCard,
                 { backgroundColor: colors.surface, borderColor: colors.border },
               ]}
             >
-              <View
-                style={[
-                  styles.formatIcon,
-                  { backgroundColor: colors.brandSoft },
-                ]}
-              >
-                <Icon size={22} color={colors.brand} />
+              <View style={[styles.dropIcon, { backgroundColor: colors.brandSoft }]}>
+                <Sparkles size={24} color={colors.brand} />
               </View>
-              <Text style={[styles.formatTitle, { color: colors.ink }]}>
-                {format.title}
+              <Text style={[typography.title, { color: colors.ink }]}>
+                Import EPUB, PDF, or TXT
               </Text>
-              <Text style={[styles.formatBody, { color: colors.inkMuted }]}>
-                {format.subtitle}
+              <Text style={[typography.small, styles.dropHint, { color: colors.inkMuted }]}>
+                Books stay stored privately on your phone and scan automatically for reading and Kokoro AI narration.
               </Text>
+              <View style={styles.formatRow}>
+                {['EPUB', 'PDF', 'TXT'].map(fmt => (
+                  <View
+                    key={fmt}
+                    style={[
+                      styles.formatPill,
+                      { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
+                    ]}
+                  >
+                    <Text style={[styles.formatPillText, { color: colors.inkMuted }]}>
+                      {fmt}
+                    </Text>
+                  </View>
+                ))}
+              </View>
             </View>
-          );
-        })}
-      </View>
-
-      <View
-        style={[
-          styles.dropzone,
-          { backgroundColor: colors.surface, borderColor: colors.brand },
-        ]}
-      >
-        <View style={[styles.addIcon, { backgroundColor: colors.brandSoft }]}>
-          <Plus size={30} color={colors.brand} />
-        </View>
-        <Text style={[styles.dropTitle, { color: colors.ink }]}>
-          Choose from your device
-        </Text>
-        <Text style={[styles.dropBody, { color: colors.inkMuted }]}>
-          The Android file picker lets you choose from Files, Drive, or
-          connected storage without giving the app broad access.
-          {'\n'}Import up to 250 MB. Preparation: TXT up to 16 MiB; PDF up to 64
-          MiB / 1,000 pages. Scanned PDFs need OCR (not included).
-        </Text>
-        <AppButton
-          label={
-            importProgress.phase === 'choosing'
-              ? 'Waiting for a file…'
-              : cancelling
-              ? 'Stopping import…'
-              : copying
-              ? 'Importing book…'
-              : complete
-              ? 'Choose another file'
-              : 'Choose file'
-          }
-          fullWidth
-          loading={busy}
-          onPress={handleChooseFile}
-        />
-        {copying ? (
-          <AppButton
-            label="Stop import"
-            icon={X}
-            variant="ghost"
-            onPress={cancelImport}
-            style={styles.cancelButton}
-          />
-        ) : null}
-      </View>
-
-      {importProgress.phase !== 'idle' ? (
-        <View
-          accessibilityLiveRegion="polite"
-          style={[
-            styles.statusCard,
-            {
-              backgroundColor: failed ? colors.surface : colors.brandSoft,
-              borderColor: failed ? colors.danger : colors.border,
-            },
-          ]}
-        >
-          <View style={styles.statusHeader}>
-            {complete ? (
-              <CheckCircle2 size={22} color={colors.success} />
-            ) : failed ? (
-              <AlertCircle size={22} color={colors.danger} />
-            ) : (
-              <FileText size={22} color={colors.brand} />
-            )}
-            <View style={styles.flex}>
-              <Text style={[styles.statusTitle, { color: colors.ink }]}>
-                {complete
-                  ? importProgress.message
-                  : failed
-                  ? 'Import needs attention'
-                  : importProgress.message}
-              </Text>
-              {selectedBook ? (
-                <Text
-                  style={[styles.statusBody, { color: colors.inkMuted }]}
-                  numberOfLines={2}
-                >
-                  {selectedBook.name}
-                  {selectedBook.size > 0
-                    ? ` · ${formatBookBytes(selectedBook.size)}`
-                    : ''}
-                </Text>
-              ) : null}
-              {error ? (
-                <Text style={[styles.statusBody, { color: colors.danger }]}>
-                  {error}
-                </Text>
-              ) : null}
-            </View>
-            {copying ? (
-              <Text style={[styles.percent, { color: colors.brand }]}>
-                {knownProgress
-                  ? `${percent}%`
-                  : formatBookBytes(importProgress.copiedBytes)}
-              </Text>
-            ) : null}
-          </View>
-          {copying && knownProgress ? (
+          ) : (
             <View
               style={[
-                styles.progressTrack,
-                { backgroundColor: colors.surfaceMuted },
+                styles.fileCard,
+                { backgroundColor: colors.surface, borderColor: colors.border },
               ]}
             >
-              <View
-                style={[
-                  styles.progressFill,
-                  {
-                    backgroundColor: colors.brand,
-                    width: `${percent}%`,
-                  },
-                ]}
-              />
+              <View style={styles.fileIcon}>
+                <FileText size={22} color="#FFFFFF" />
+              </View>
+              <View style={styles.flex}>
+                <Text style={[typography.label, { color: colors.ink }]} numberOfLines={2}>
+                  {liveImportedBook?.title ?? previewTitleFromSelection(file.name)}
+                </Text>
+                <Text style={[typography.small, { color: colors.inkMuted }]} numberOfLines={1}>
+                  {fileExtension}
+                  {file.size > 0 ? ` · ${formatBookBytes(file.size)}` : ''}
+                  {liveImportedBook?.author && liveImportedBook.author !== 'Unknown author'
+                    ? ` · ${liveImportedBook.author}`
+                    : ''}
+                </Text>
+              </View>
+              {!complete && !copying && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Change file"
+                  disabled={busy}
+                  onPress={pickFile}
+                  style={styles.changeBtn}
+                >
+                  <Text style={[typography.label, { color: colors.brand }]}>Change</Text>
+                </Pressable>
+              )}
             </View>
-          ) : null}
-          {complete && importedId ? (
-            <View style={styles.genreSection}>
-              <Text style={[styles.genreLabel, { color: colors.ink }]}>
-                Category:
-              </Text>
-              <View style={styles.genreChips}>
-                {categories.map(c => {
-                  const book = books.find(b => b.id === importedId);
-                  const isCurrent =
-                    c.toLowerCase() === 'default'
-                      ? !book?.genre ||
-                        book.genre === 'Default' ||
-                        book.genre === 'Uncategorized'
-                      : book?.genre?.toLowerCase() === c.toLowerCase();
+          )}
+
+          {file && !complete && !copying && (
+            <View style={styles.categorySection}>
+              <View style={styles.categoryHeader}>
+                <View style={styles.categoryTitleRow}>
+                  <Folder size={15} color={colors.inkMuted} />
+                  <Text style={[styles.sectionEyebrow, { color: colors.inkMuted }]}>
+                    CATEGORY
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="New category"
+                  onPress={() => setAddingCategory(!addingCategory)}
+                >
+                  <Text style={[styles.newCategoryLink, { color: colors.brand }]}>
+                    {addingCategory ? 'Done' : '+ New'}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.categoryChips}
+              >
+                {categories.map(item => {
+                  const selected = item === category;
                   return (
                     <Pressable
-                      key={c}
+                      key={item}
                       accessibilityRole="button"
-                      accessibilityState={{ selected: isCurrent }}
-                      onPress={async () => {
-                        if (book) {
-                          await updateBookMetadata(
-                            importedId,
-                            book.title,
-                            book.author,
-                            c,
-                            book.coverChoice ?? -1,
-                          );
-                        }
-                      }}
+                      accessibilityState={{ selected }}
+                      onPress={() => setCategory(item)}
                       style={[
-                        styles.genreChip,
+                        styles.categoryChip,
                         {
-                          backgroundColor: isCurrent ? colors.brand : colors.surface,
-                          borderColor: isCurrent ? colors.brand : colors.border,
+                          backgroundColor: selected
+                            ? colors.brandSoft
+                            : colors.surfaceMuted,
+                          borderColor: selected ? colors.brand : colors.border,
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.genreChipText,
-                          { color: isCurrent ? colors.white : colors.ink },
+                          styles.categoryChipText,
+                          { color: selected ? colors.brand : colors.ink },
                         ]}
                       >
-                        {c}
+                        {item}
                       </Text>
                     </Pressable>
                   );
                 })}
-              </View>
-            </View>
-          ) : null}
-          {complete && importedId ? (
-            <AppButton
-              label="Open imported book"
-              fullWidth
-              onPress={() =>
-                navigation.navigate('BookDetails', { bookId: importedId })
-              }
-              style={styles.doneButton}
-            />
-          ) : null}
-          {complete ? (
-            <AppButton
-              label="Back to library"
-              variant="secondary"
-              fullWidth
-              onPress={() => navigation.goBack()}
-              style={styles.doneButton}
-            />
-          ) : null}
-        </View>
-      ) : null}
+              </ScrollView>
 
-      <View style={[styles.privacy, { backgroundColor: colors.listenSoft }]}>
-        <LockKeyhole size={20} color={colors.listen} />
-        <View style={styles.flex}>
-          <Text style={[styles.privacyTitle, { color: colors.ink }]}>
-            Private by design
+              {addingCategory && (
+                <View style={[styles.create, { backgroundColor: colors.surfaceMuted }]}>
+                  <TextInput
+                    accessibilityLabel="New category name"
+                    autoFocus
+                    placeholder="Category name (e.g. Fantasy)"
+                    placeholderTextColor={colors.inkMuted}
+                    value={newCategory}
+                    onChangeText={setNewCategory}
+                    onSubmitEditing={createCategory}
+                    style={[styles.input, { color: colors.ink }]}
+                  />
+                  <AppButton
+                    label="Create"
+                    disabled={!newCategory.trim()}
+                    onPress={createCategory}
+                  />
+                </View>
+              )}
+              {categoryError && (
+                <Text style={{ color: colors.danger }}>
+                  Could not create the category.
+                </Text>
+              )}
+            </View>
+          )}
+
+          {(copying || complete || error) && (
+            <View
+              style={[
+                styles.statusCard,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: error ? colors.danger : colors.border,
+                },
+              ]}
+              accessibilityLiveRegion="polite"
+            >
+              <View style={styles.statusHeader}>
+                {copying || isScanning ? (
+                  <ActivityIndicator size="small" color={colors.brand} />
+                ) : (
+                  <Check size={17} color={colors.brand} />
+                )}
+                <Text
+                  style={[
+                    typography.label,
+                    styles.flex,
+                    { color: error ? colors.danger : colors.ink },
+                  ]}
+                >
+                  {error
+                    ? error
+                    : copying
+                    ? `${importProgress.message}${copyPercent > 0 ? ` · ${copyPercent}%` : ''}`
+                    : isReady
+                    ? 'Ready to read & listen'
+                    : isScanning
+                    ? `${liveImportedBook?.preparationMessage ?? 'Scanning chapters & text'} · ${scanPercent}%`
+                    : importProgress.message}
+                </Text>
+              </View>
+
+              {(copying || isScanning) && (
+                <View style={[styles.progressTrack, { backgroundColor: colors.surfaceMuted }]}>
+                  <View
+                    style={[
+                      styles.progressFill,
+                      {
+                        backgroundColor: colors.listen,
+                        width: `${copying ? Math.max(8, copyPercent) : Math.max(8, scanPercent)}%`,
+                      },
+                    ]}
+                  />
+                </View>
+              )}
+            </View>
+          )}
+
+          {copying ? (
+            <AppButton
+              label="Stop import"
+              variant="secondary"
+              disabled={importProgress.phase === 'cancelling'}
+              onPress={cancelImport}
+            />
+          ) : complete && importedId ? (
+            <View style={styles.completeActions}>
+              {isReady && (
+                <View style={styles.quickActionRow}>
+                  <AppButton
+                    label="Read now"
+                    icon={BookOpen}
+                    onPress={() =>
+                      navigation.replace('Reader', {
+                        bookId: importedId,
+                        mode: 'read',
+                      })
+                    }
+                    style={styles.flex}
+                  />
+                  <AppButton
+                    label="Listen"
+                    icon={Headphones}
+                    variant="secondary"
+                    onPress={() =>
+                      navigation.replace('Reader', {
+                        bookId: importedId,
+                        mode: 'audiobook',
+                      })
+                    }
+                    style={styles.flex}
+                  />
+                </View>
+              )}
+              <AppButton
+                label="Open imported book"
+                variant={isReady ? 'ghost' : 'primary'}
+                onPress={() =>
+                  navigation.replace('BookDetails', { bookId: importedId })
+                }
+              />
+            </View>
+          ) : file ? (
+            <AppButton
+              label="Add to library"
+              icon={Plus}
+              disabled={busy}
+              onPress={addBook}
+            />
+          ) : (
+            <AppButton
+              label="Choose file"
+              icon={Plus}
+              loading={picking}
+              onPress={pickFile}
+            />
+          )}
+
+          <Text style={[typography.small, styles.footer, { color: colors.inkMuted }]}>
+            100% offline · Stored privately on this device
           </Text>
-          <Text style={[styles.privacyBody, { color: colors.inkMuted }]}>
-            Your file is not uploaded. Protected books cannot be read or
-            narrated.
-          </Text>
-        </View>
-      </View>
-    </Screen>
+        </ScrollView>
+      </SafeAreaView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  content: { padding: spacing.lg, paddingBottom: spacing.xxl },
-  heading: { alignItems: 'center', marginTop: spacing.lg },
-  title: { ...typography.pageTitle, textAlign: 'center' },
-  intro: {
-    ...typography.body,
-    textAlign: 'center',
-    marginTop: spacing.xs,
-    maxWidth: 520,
+  screen: { flex: 1, justifyContent: 'flex-end' },
+  sheet: { maxHeight: '88%', borderTopLeftRadius: 28, borderTopRightRadius: 28 },
+  handle: {
+    alignSelf: 'center',
+    opacity: 0.4,
+    width: 42,
+    height: 4,
+    borderRadius: 4,
+    marginTop: 10,
   },
-  formats: { flexDirection: 'row', gap: spacing.xs, marginTop: spacing.xl },
-  formatCard: {
-    flex: 1,
-    minHeight: 132,
-    padding: spacing.sm,
-    borderWidth: 1,
-    borderRadius: radius.md,
-    alignItems: 'center',
-  },
-  formatIcon: {
+  content: { paddingHorizontal: 22, paddingTop: 10, paddingBottom: 20, gap: 14 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 },
+  headerCopy: { flex: 1, gap: 2 },
+  close: {
     width: 42,
     height: 42,
-    borderRadius: 14,
-    alignItems: 'center',
     justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: -8,
   },
-  formatTitle: { ...typography.label, marginTop: spacing.xs },
-  formatBody: {
-    ...typography.small,
-    fontSize: 11,
-    textAlign: 'center',
-    marginTop: 2,
-  },
-  dropzone: {
-    marginTop: spacing.lg,
-    padding: spacing.lg,
-    borderWidth: 1.5,
-    borderStyle: 'dashed',
+  dropCard: {
     borderRadius: radius.lg,
+    borderWidth: 1,
+    padding: spacing.lg,
     alignItems: 'center',
+    gap: 8,
   },
-  addIcon: {
-    width: 64,
-    height: 64,
-    borderRadius: 22,
+  dropIcon: {
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 4,
+  },
+  dropHint: { textAlign: 'center', maxWidth: 300, lineHeight: 18 },
+  formatRow: { flexDirection: 'row', gap: 8, marginTop: 6 },
+  formatPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+  },
+  formatPillText: { fontSize: 11, fontWeight: '700', letterSpacing: 0.5 },
+  fileCard: {
+    flexDirection: 'row',
+    gap: 12,
+    alignItems: 'center',
+    borderRadius: radius.md,
+    borderWidth: 1,
+    padding: 12,
+  },
+  fileIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    backgroundColor: '#4941BC',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  dropTitle: { ...typography.sectionTitle, marginTop: spacing.md },
-  dropBody: {
-    ...typography.small,
-    textAlign: 'center',
-    maxWidth: 440,
-    marginTop: spacing.xs,
-    marginBottom: spacing.lg,
-  },
-  cancelButton: { marginTop: spacing.xs },
-  statusCard: {
-    marginTop: spacing.md,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderRadius: radius.md,
-  },
-  statusHeader: {
+  flex: { flex: 1 },
+  changeBtn: { minHeight: 40, justifyContent: 'center', paddingHorizontal: 6 },
+  categorySection: { gap: 8 },
+  categoryHeader: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
-  statusTitle: typography.label,
-  statusBody: { ...typography.small, marginTop: 2 },
-  percent: { ...typography.label, fontVariant: ['tabular-nums'] },
+  categoryTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  sectionEyebrow: { fontSize: 11, fontWeight: '800', letterSpacing: 0.9 },
+  newCategoryLink: { fontSize: 13, fontWeight: '700' },
+  categoryChips: { gap: 8, paddingVertical: 2 },
+  categoryChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+  },
+  categoryChipText: { fontSize: 13, fontWeight: '600' },
+  create: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderRadius: 14,
+    padding: 6,
+  },
+  input: { minHeight: 44, flex: 1, paddingHorizontal: 8, ...typography.body },
+  statusCard: {
+    borderRadius: radius.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  statusHeader: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   progressTrack: {
-    height: 7,
+    height: 6,
     borderRadius: radius.pill,
     overflow: 'hidden',
-    marginTop: spacing.md,
   },
   progressFill: { height: '100%', borderRadius: radius.pill },
-  doneButton: { marginTop: spacing.md },
-  genreSection: { marginTop: spacing.md, gap: spacing.xs },
-  genreLabel: { ...typography.label, fontSize: 13 },
-  genreChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 },
-  genreChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-  },
-  genreChipText: { fontSize: 12, fontWeight: '600' },
-  privacy: {
-    marginTop: spacing.lg,
-    padding: spacing.md,
-    borderRadius: radius.md,
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: spacing.sm,
-  },
-  privacyTitle: typography.label,
-  privacyBody: { ...typography.small, marginTop: 2 },
-  flex: { flex: 1 },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.65)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: spacing.lg,
-  },
-  categoryModalCard: {
-    width: '100%',
-    maxWidth: 420,
-    borderRadius: radius.xl,
-    padding: spacing.xl,
-    borderWidth: 1,
-    maxHeight: '85%',
-  },
-  modalHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  modalHeaderIcon: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modalTitle: {
-    ...typography.sectionTitle,
-    fontSize: 18,
-  },
-  bookNameBadge: {
-    marginTop: spacing.sm,
-    marginBottom: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-    borderRadius: radius.sm,
-  },
-  bookNameText: {
-    ...typography.small,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  categoryPrompt: {
-    ...typography.label,
-    fontSize: 13,
-  },
-  categoryListScroll: {
-    maxHeight: 220,
-    marginVertical: spacing.xs,
-  },
-  categoryOptionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.md,
-    marginVertical: 2,
-  },
-  radioCircle: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: spacing.sm,
-  },
-  categoryOptionText: {
-    ...typography.body,
-    fontSize: 15,
-    flex: 1,
-  },
-  createRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginTop: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  createRowText: {
-    ...typography.label,
-    fontSize: 14,
-  },
-  createCategoryInputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginTop: spacing.sm,
-  },
-  createInput: {
-    ...typography.body,
-    flex: 1,
-    height: 42,
-    borderWidth: 1,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.sm,
-    fontSize: 14,
-  },
-  addCategoryButton: {
-    minWidth: 60,
-  },
-  cancelCreateButton: {
-    padding: spacing.xs,
-  },
-  modalActions: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.lg,
-  },
-  modalActionFlex: {
-    flex: 1,
-  },
+  completeActions: { gap: 10 },
+  quickActionRow: { flexDirection: 'row', gap: 10 },
+  footer: { textAlign: 'center' },
 });

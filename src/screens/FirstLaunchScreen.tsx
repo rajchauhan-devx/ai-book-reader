@@ -22,7 +22,7 @@ export function FirstLaunchScreen({onContinue}: Props) {
       <View style={styles.content}>
         <View style={styles.brandRow}>
           <View style={[styles.brandMark, {backgroundColor: colors.brand}]}>
-            <BookOpenText size={26} color={colors.white} />
+            <BookOpenText size={26} color={colors.onBrand} />
           </View>
           <Text style={[styles.brandName, {color: colors.ink}]}>AI Book Reader</Text>
         </View>
@@ -33,9 +33,9 @@ export function FirstLaunchScreen({onContinue}: Props) {
               <Headphones size={48} color={colors.listenSoft} strokeWidth={1.7} />
             </View>
           </View>
-          <Text style={[styles.title, {color: colors.ink}]}>Every book can become an audiobook.</Text>
+          <Text style={[styles.title, {color: colors.ink}]}>Read or listen to your books.</Text>
           <Text style={[styles.subtitle, {color: colors.inkMuted}]}>
-            Import your own books and listen in a natural voice. Reading and narration happen privately on this device.
+            Import your own books and listen in a natural voice. Reading and offline narration stay on this device by default.
           </Text>
         </View>
 
@@ -59,7 +59,7 @@ export function FirstLaunchScreen({onContinue}: Props) {
         <View style={styles.footer}>
           <AppButton label="Open my library" fullWidth onPress={onContinue} />
           <Text style={[styles.footerNote, {color: colors.inkMuted}]}>
-            Voice setup is optional and can be completed later from Home.
+            Set up an offline voice anytime in Settings.
           </Text>
         </View>
       </View>
@@ -87,4 +87,3 @@ const styles = StyleSheet.create({
   footer: {marginTop: 'auto', paddingTop: spacing.lg},
   footerNote: {...typography.small, textAlign: 'center', marginTop: spacing.sm},
 });
-

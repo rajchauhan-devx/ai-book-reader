@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import {BookProgress, ReadingStats} from '../components/ReadingProgress';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -11,12 +12,14 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { Plus, Search } from 'lucide-react-native';
-import { useNavigation } from '@react-navigation/native';
+import { BookOpen, Grid2X2, Headphones, List, Plus, Search, SlidersHorizontal, X } from 'lucide-react-native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Screen } from '../components/Screen';
 import { AppButton } from '../components/AppButton';
 import { BookCard } from '../components/BookCard';
+import { BookCover } from '../components/BookCover';
+import { IconButton } from '../components/IconButton';
 import {
   LibrarySortMenu,
   librarySortOptions as sorts,
@@ -24,11 +27,11 @@ import {
 import { useAppTheme } from '../theme/ThemeProvider';
 import { radius, spacing, typography } from '../theme/tokens';
 import type { RootStackParamList } from '../types/navigation';
-import type { Book, BookFormat } from '../types/library';
+import type { Book } from '../types/library';
 import { useLibrary } from '../state/LibraryProvider';
 import {
   filterBooks,
-  getDistinctGenres,
+  continueReading,
   type LibrarySort,
 } from '../services/libraryView';
 
@@ -49,7 +52,18 @@ export function LibraryScreen() {
   } = useLibrary();
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<LibrarySort>('recent');
-  const [selectedCategory, setSelectedCategory] = useState<string>('Default');
+  const [selectedCategory, setSelectedCategory] = useState('all');
+  const [showSearch, setShowSearch] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
+  const [listView, setListView] = useState(false);
+  useFocusEffect(
+    useCallback(() => {
+      const frame = requestAnimationFrame(() => {
+        refresh();
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [refresh]),
+  );
   const [newCategoryModalOpen, setNewCategoryModalOpen] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState('');
   const [sortOpen, setSortOpen] = useState(false);
@@ -57,8 +71,13 @@ export function LibraryScreen() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [removing, setRemoving] = useState(false);
 
-  const columns = width >= 960 ? 5 : width >= 720 ? 4 : 2;
-  const cardWidth = (width - 40 - (columns - 1) * 16) / columns;
+  const columns = listView ? 1 : width >= 940 ? 5 : width >= 700 ? 4 : 3;
+  const gridGap = 12;
+  const cardWidth = Math.floor((width - 40 - (columns - 1) * gridGap) / columns);
+  const resume = continueReading(books);
+  const featured = resume?.parserVersion && selectedCategory === 'all' && !showSearch && !query && !selecting
+    ? resume
+    : undefined;
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -141,29 +160,6 @@ export function LibraryScreen() {
     );
   }
 
-  function menu(book: Book) {
-    Alert.alert(
-      book.title,
-      book.remaining,
-      [
-        { text: 'Book details', onPress: () => details(book) },
-        {
-          text: 'Select book',
-          onPress: () => {
-            setSelecting(true);
-            toggle(book.id);
-          },
-        },
-        {
-          text: 'Remove',
-          style: 'destructive',
-          onPress: () => confirmRemove([book.id]),
-        },
-      ],
-      { cancelable: true },
-    );
-  }
-
   return (
     <Screen scroll={false}>
       <LibrarySortMenu
@@ -238,13 +234,92 @@ export function LibraryScreen() {
         </Pressable>
       </Modal>
 
+      <Modal visible={showFilters} transparent animationType="slide" onRequestClose={() => setShowFilters(false)}>
+        <View style={styles.filtersOverlay}>
+          <Pressable
+            accessibilityLabel="Close library filters"
+            onPress={() => setShowFilters(false)}
+            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlay }]}
+          />
+          <View style={[styles.filtersSheet, { backgroundColor: colors.surfaceElevated }]}>
+            <View style={styles.topRow}>
+              <Text style={[typography.sectionTitle, { color: colors.ink }]}>Library filters</Text>
+              <IconButton icon={X} label="Close filters" onPress={() => setShowFilters(false)} />
+            </View>
+            <AppButton
+              label={`Sort · ${sorts.find(item => item.value === sort)?.label ?? 'Recent'}`}
+              variant="secondary"
+              onPress={() => {
+                setShowFilters(false);
+                setSortOpen(true);
+              }}
+            />
+            <Text style={[typography.label, { color: colors.inkMuted }]}>Category</Text>
+            <ScrollView style={styles.categoryList} keyboardShouldPersistTaps="handled">
+              {['all', ...categories.filter(category => category.toLowerCase() !== 'all')].map(category => {
+                const isSelected = selectedCategory.toLowerCase() === category.toLowerCase();
+                return (
+                  <Pressable
+                    key={category}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected }}
+                    onPress={() => {
+                      setSelectedCategory(category);
+                      setShowFilters(false);
+                    }}
+                    onLongPress={category === 'all' || category.toLowerCase() === 'default' ? undefined : () => {
+                      Alert.alert('Delete category?', category, [
+                        { text: 'Cancel', style: 'cancel' },
+                        { text: 'Delete', style: 'destructive', onPress: async () => {
+                          await deleteCategory(category);
+                          if (isSelected) setSelectedCategory('all');
+                        } },
+                      ]);
+                    }}
+                    style={[styles.categoryChoice, isSelected && { backgroundColor: colors.brandSoft }]}
+                  >
+                    <Text style={[typography.label, { color: isSelected ? colors.brand : colors.ink }]}>
+                      {category === 'all' ? 'All books' : category}
+                    </Text>
+                    <Text style={[typography.small, { color: colors.inkMuted }]}>
+                      {category === 'all' ? books.length : categoryCounts[category] ?? 0}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            <AppButton
+              label="New category"
+              icon={Plus}
+              variant="ghost"
+              onPress={() => {
+                setShowFilters(false);
+                setNewCategoryInput('');
+                setNewCategoryModalOpen(true);
+              }}
+            />
+            {books.length > 0 && (
+              <AppButton
+                label={selecting ? 'Done selecting' : 'Select books'}
+                variant="secondary"
+                onPress={() => {
+                  setSelecting(!selecting);
+                  setSelected(new Set());
+                  setShowFilters(false);
+                }}
+              />
+            )}
+          </View>
+        </View>
+      </Modal>
+
       <FlatList
-        key={columns}
+        key={listView ? 'list' : columns}
         numColumns={columns}
         data={visible}
         keyExtractor={item => item.id}
         contentContainerStyle={styles.content}
-        columnWrapperStyle={styles.row}
+        columnWrapperStyle={columns > 1 ? styles.row : undefined}
         keyboardShouldPersistTaps="handled"
         refreshing={loading}
         onRefresh={refresh}
@@ -254,175 +329,128 @@ export function LibraryScreen() {
         ListHeaderComponent={
           <View style={styles.header}>
             <View style={styles.topRow}>
-              <View style={styles.flex}>
-                <Text style={[styles.eyebrow, { color: colors.brand }]}>
-                  MY COLLECTION
+              <Text style={[styles.title, { color: colors.ink }]}>Library</Text>
+              <View style={styles.headerActions}>
+                <IconButton
+                  icon={showSearch ? X : Search}
+                  label={showSearch ? 'Close search' : 'Search library'}
+                  onPress={() => {
+                    if (showSearch) setQuery('');
+                    setShowSearch(!showSearch);
+                  }}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Add a book"
+                  onPress={() => navigation.navigate('ImportBook')}
+                  style={[styles.addButton, { backgroundColor: colors.action }]}
+                >
+                  <Plus size={24} color={colors.onAction} />
+                </Pressable>
+              </View>
+            </View>
+            {showSearch ? (
+              <View style={[styles.search, { backgroundColor: colors.surfaceMuted }]}>
+                <Search size={18} color={colors.inkMuted} />
+                <TextInput
+                  autoFocus
+                  accessibilityLabel="Search books or authors"
+                  placeholder="Search books"
+                  placeholderTextColor={colors.inkMuted}
+                  value={query}
+                  onChangeText={setQuery}
+                  style={[styles.input, { color: colors.ink }]}
+                />
+              </View>
+            ) : null}
+
+            {featured ? (
+              <View style={[styles.feature, styles.featureDark]}>
+                <View style={[styles.featureOrbit, { backgroundColor: featured.cover.accent }]} />
+                <View style={styles.featureArt} pointerEvents="none">
+                  <BookCover book={featured} width={Math.min(162, (width - 40) * 0.39)} height={218} cornerRadius={14} />
+                </View>
+                <View style={styles.featureCopy}>
+                  <Text style={styles.featureLabel}>{featured.lastOpenedAt ? 'Continue reading' : 'Ready to read'}</Text>
+                  <Text style={styles.featureTitle} numberOfLines={3}>{featured.title}</Text>
+                  <Text style={styles.featureAuthor} numberOfLines={1}>{featured.author}</Text>
+                  <BookProgress book={featured} dark />
+                  <View style={styles.featureActions}>
+                    <AppButton
+                      label="Read"
+                      onPress={() => navigation.navigate('Reader', { bookId: featured.id, mode: 'read' })}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Listen to ${featured.title}`}
+                      onPress={() => navigation.navigate('Reader', { bookId: featured.id, mode: 'audiobook' })}
+                      style={styles.featureListen}
+                    >
+                      <Headphones size={20} color="#F7F8FA" />
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+            ) : null}
+
+            {!!books.length && !selecting && !showSearch && <ReadingStats books={books} />}
+            <View style={styles.tools}>
+              <View style={styles.shelfCopy}>
+                <Text style={[typography.sectionTitle, { color: colors.ink }]} numberOfLines={1}>
+                  {selectedCategory === 'all' ? 'Your books' : selectedCategory}
                 </Text>
-                <Text style={[styles.title, { color: colors.ink }]}>
-                  Library
+                <Text style={[typography.small, { color: colors.inkMuted }]}>
+                  {visible.length} {visible.length === 1 ? 'book' : 'books'}
                 </Text>
               </View>
-              <AppButton
-                label="Import"
-                icon={Plus}
-                onPress={() => navigation.navigate('ImportBook')}
+              {books.length > 1 && <Pressable accessibilityRole="button" accessibilityLabel="Recently added"
+                accessibilityState={{selected: sort === 'added'}} onPress={() => setSort(sort === 'added' ? 'recent' : 'added')}
+                style={{paddingHorizontal: 10, paddingVertical: 9, borderRadius: 16, backgroundColor: sort === 'added' ? colors.brandSoft : colors.surfaceMuted}}>
+                <Text style={{fontSize: 12, fontWeight: '600', color: colors.ink}}>Newest</Text>
+              </Pressable>}
+              <IconButton icon={SlidersHorizontal} label="Filter and sort books" onPress={() => setShowFilters(true)} />
+              <IconButton
+                icon={listView ? Grid2X2 : List}
+                label={listView ? 'Show grid view' : 'Show list view'}
+                onPress={() => setListView(!listView)}
               />
             </View>
 
-            {/* Category Tabs: Default, User Categories, + New */}
-            <View style={styles.categoryTabsContainer}>
+            {categories.length > 0 && books.length > 0 ? (
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.categoryScroll}
+                contentContainerStyle={styles.quickFilterRow}
               >
-                {categories.map(cat => {
-                  const isSelected =
-                    selectedCategory.toLowerCase() === cat.toLowerCase();
-                  const count = categoryCounts[cat] ?? 0;
+                {['all', ...categories.filter(c => c.toLowerCase() !== 'all')].map(cat => {
+                  const active = selectedCategory.toLowerCase() === cat.toLowerCase();
                   return (
                     <Pressable
                       key={cat}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: isSelected }}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
                       onPress={() => setSelectedCategory(cat)}
-                      onLongPress={() => {
-                        if (cat.toLowerCase() !== 'default') {
-                          Alert.alert(
-                            `Category: ${cat}`,
-                            'Manage this category',
-                            [
-                              { text: 'Cancel', style: 'cancel' },
-                              {
-                                text: 'Delete Category',
-                                style: 'destructive',
-                                onPress: async () => {
-                                  await deleteCategory(cat);
-                                  if (
-                                    selectedCategory.toLowerCase() ===
-                                    cat.toLowerCase()
-                                  ) {
-                                    setSelectedCategory('Default');
-                                  }
-                                },
-                              },
-                            ],
-                          );
-                        }
-                      }}
                       style={[
-                        styles.categoryTab,
+                        styles.quickFilterChip,
                         {
-                          backgroundColor: isSelected
-                            ? colors.brand
-                            : colors.surface,
-                          borderColor: isSelected ? colors.brand : colors.border,
+                          backgroundColor: active ? colors.brandSoft : colors.surface,
+                          borderColor: active ? colors.brand : colors.border,
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.categoryTabText,
-                          { color: isSelected ? colors.white : colors.ink },
+                          styles.quickFilterText,
+                          { color: active ? colors.brand : colors.inkMuted },
                         ]}
                       >
-                        {cat}
+                        {cat === 'all' ? 'All' : cat}
                       </Text>
-                      {count > 0 && (
-                        <View
-                          style={[
-                            styles.categoryBadge,
-                            {
-                              backgroundColor: isSelected
-                                ? 'rgba(255, 255, 255, 0.25)'
-                                : colors.surfaceMuted,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.categoryBadgeText,
-                              {
-                                color: isSelected
-                                  ? colors.white
-                                  : colors.inkMuted,
-                              },
-                            ]}
-                          >
-                            {count}
-                          </Text>
-                        </View>
-                      )}
                     </Pressable>
                   );
                 })}
-
-                {/* + New Category Button */}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Create new category"
-                  onPress={() => {
-                    setNewCategoryInput('');
-                    setNewCategoryModalOpen(true);
-                  }}
-                  style={[
-                    styles.newCategoryBtn,
-                    {
-                      borderColor: colors.brand,
-                      backgroundColor: colors.surface,
-                    },
-                  ]}
-                >
-                  <Plus size={15} color={colors.brand} />
-                  <Text
-                    style={[styles.newCategoryText, { color: colors.brand }]}
-                  >
-                    New
-                  </Text>
-                </Pressable>
               </ScrollView>
-            </View>
-
-            {/* Search Input */}
-            <View
-              style={[
-                styles.search,
-                { backgroundColor: colors.surface, borderColor: colors.border },
-              ]}
-            >
-              <Search size={18} color={colors.inkMuted} />
-              <TextInput
-                accessibilityLabel="Search books or authors"
-                placeholder="Search title, author or genre"
-                placeholderTextColor={colors.inkMuted}
-                value={query}
-                onChangeText={setQuery}
-                style={[styles.input, { color: colors.ink }]}
-              />
-            </View>
-
-            {/* Sort & Select Tools */}
-            <View style={styles.tools}>
-              <Text style={[styles.bookCount, { color: colors.inkMuted }]}>
-                {visible.length} {visible.length === 1 ? 'book' : 'books'}
-              </Text>
-              <View style={styles.toolActions}>
-                <AppButton
-                  label={sorts.find(item => item.value === sort)!.label}
-                  variant="ghost"
-                  onPress={() => setSortOpen(true)}
-                />
-                <AppButton
-                  label={selecting ? 'Done selecting' : 'Select'}
-                  variant="ghost"
-                  disabled={removing || books.length === 0}
-                  onPress={() => {
-                    setSelecting(!selecting);
-                    setSelected(new Set());
-                  }}
-                />
-              </View>
-            </View>
+            ) : null}
 
             {selecting ? (
               <AppButton
@@ -450,28 +478,22 @@ export function LibraryScreen() {
           <BookCard
             book={item}
             width={cardWidth}
+            compact={listView}
             selected={selected.has(item.id)}
             selecting={selecting && !item.isSample}
             onPress={() =>
               selecting && !item.isSample ? toggle(item.id) : details(item)
             }
-            onLongPress={
-              item.isSample
-                ? undefined
-                : () => {
-                    setSelecting(true);
-                    toggle(item.id);
-                  }
-            }
-            onMenu={item.isSample || selecting ? undefined : () => menu(item)}
           />
         )}
         ListEmptyComponent={
           <View style={styles.empty}>
+            {!books.length && !loading ? <BookOpen size={34} color={colors.brand} /> : null}
             <Text
               style={[
                 styles.subtitle,
-                { color: colors.ink, textAlign: 'center' },
+                styles.emptyTitle,
+                { color: colors.ink },
               ]}
             >
               {loading
@@ -480,7 +502,7 @@ export function LibraryScreen() {
                 ? 'No matching books'
                 : 'No books yet'}
             </Text>
-            <Text style={[styles.small, { color: colors.inkMuted, textAlign: 'center', maxWidth: 300 }]}>
+            <Text style={[styles.small, styles.emptyBody, { color: colors.inkMuted }]}>
               {books.length
                 ? query.trim()
                   ? 'No books match your search.'
@@ -489,11 +511,11 @@ export function LibraryScreen() {
             </Text>
             {books.length ? (
               <AppButton
-                label={query ? 'Clear search' : 'Switch to Default category'}
+                label={query ? 'Clear search' : 'Show all books'}
                 variant="ghost"
                 onPress={() => {
                   setQuery('');
-                  setSelectedCategory('Default');
+                  setSelectedCategory('all');
                 }}
               />
             ) : (
@@ -511,91 +533,41 @@ export function LibraryScreen() {
 }
 
 const styles = StyleSheet.create({
-  content: { padding: 20, paddingBottom: 110 },
-  header: { gap: 14, marginBottom: 20 },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  row: { gap: 16, marginBottom: 24 },
-  flex: { flex: 1, gap: 4 },
-  eyebrow: { ...typography.small, fontWeight: '800', letterSpacing: 1.2 },
-  title: typography.pageTitle,
+  content: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 24 },
+  header: { gap: 16, marginBottom: 16 },
+  topRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  addButton: { width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center' },
+  row: { gap: 12, marginBottom: 18 },
+  title: typography.display,
   subtitle: typography.sectionTitle,
   small: typography.small,
   search: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    borderRadius: radius.md,
-    marginVertical: 4,
+    flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, borderRadius: 16,
   },
-  input: { ...typography.body, flex: 1, minHeight: 44 },
-  tools: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    marginTop: 2,
-  },
-  bookCount: {
-    ...typography.label,
-    fontSize: 13,
-  },
-  toolActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  empty: { gap: spacing.sm, paddingVertical: 32, alignItems: 'center' },
-  categoryTabsContainer: {
-    marginVertical: 4,
-  },
-  categoryScroll: {
-    gap: 8,
-    alignItems: 'center',
-    paddingVertical: 2,
-  },
-  categoryTab: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    gap: 6,
-  },
-  categoryTabText: {
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  categoryBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: radius.pill,
-  },
-  categoryBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  newCategoryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: radius.pill,
-    borderWidth: 1.5,
-    borderStyle: 'dashed',
-  },
-  newCategoryText: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
+  input: { ...typography.body, flex: 1, minHeight: 48 },
+  feature: { borderRadius: 24, overflow: 'hidden', minHeight: 230, justifyContent: 'center', padding: 20 },
+  featureDark: { backgroundColor: '#24243D' },
+  featureOrbit: { position: 'absolute', right: '-14%', top: '-18%', width: '71%', aspectRatio: 1, borderRadius: 200, opacity: 0.16 },
+  featureArt: { position: 'absolute', right: 12, bottom: 11 },
+  featureCopy: { width: '56%', alignItems: 'flex-start' },
+  featureLabel: { color: '#C8CDDE', fontWeight: '700', fontSize: 13 },
+  featureTitle: { color: '#F7F8FA', fontWeight: '800', fontSize: 27, lineHeight: 29, letterSpacing: -1, marginTop: 8 },
+  featureAuthor: { color: '#D3D6E4', fontSize: 12, marginTop: 7, maxWidth: '100%' },
+  featureActions: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 15 },
+  featureListen: { width: 48, height: 48, borderRadius: 24, backgroundColor: '#3A3A54', alignItems: 'center', justifyContent: 'center' },
+  tools: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 },
+  quickFilterRow: { gap: 8, paddingVertical: 2 },
+  quickFilterChip: { paddingHorizontal: 13, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
+  quickFilterText: { fontSize: 12.5, fontWeight: '600' },
+  shelfCopy: { flex: 1, gap: 2 },
+  empty: { gap: 12, paddingVertical: 38, alignItems: 'center' },
+  emptyTitle: { textAlign: 'center' },
+  emptyBody: { textAlign: 'center', maxWidth: 300 },
+  filtersOverlay: { flex: 1, justifyContent: 'flex-end' },
+  filtersSheet: { maxHeight: '86%', borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 20, paddingBottom: 36, gap: 10 },
+  categoryList: { flexGrow: 0 },
+  categoryChoice: { minHeight: 46, paddingHorizontal: 12, borderRadius: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   modalOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.65)',

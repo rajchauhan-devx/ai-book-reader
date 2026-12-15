@@ -12,6 +12,7 @@ import type {
 import type {
   Book,
   BookChapter,
+  BookIntroPlan,
   ChapterPage,
   BookFormat,
   BookImportState,
@@ -19,6 +20,7 @@ import type {
   ImportedBook,
 } from '../types/library';
 
+export const SHORT_INTRO_CHAPTER_ID = '__short_intro__';
 export const BOOK_IMPORT_EVENT = 'BookImportProgress';
 export const MAX_BOOK_BYTES = 250 * 1024 * 1024;
 
@@ -66,11 +68,17 @@ type NativeBookLibrary = {
   prepareBook(bookId: string): Promise<unknown>;
   cancelPreparation(bookId: string): Promise<unknown | null>;
   listChapters(bookId: string): Promise<unknown>;
+  getBookIntroPlan?(bookId: string): Promise<unknown | null>;
   getChapterPage(
     bookId: string,
     chapterId: string,
     offset: number,
   ): Promise<unknown>;
+  getSentencePageOffset?(
+    bookId: string,
+    chapterId: string,
+    sentenceIndex: number,
+  ): Promise<number>;
   updateSentencesBatch(
     updates: Array<{ id: string; normalizedText: string }>,
   ): Promise<boolean>;
@@ -168,6 +176,7 @@ export function normalizeImportedBook(value: unknown): ImportedBook {
     author: stringValue(record.author, 'Unknown author'),
     genre: stringValue(record.genre, 'Uncategorized'),
     progress,
+    estimatedMinutes: Math.max(0, numberValue(record.estimatedMinutes, 0)),
     remaining:
       importState === 'ready'
         ? progress > 0
@@ -186,6 +195,9 @@ export function normalizeImportedBook(value: unknown): ImportedBook {
           ? stringValue(record.coverImageUri) || undefined
           : undefined,
     },
+    hasRecordedNarration: record.hasRecordedNarration === true,
+    recordedChapterIds: Array.isArray(record.recordedChapterIds) ? record.recordedChapterIds.filter((id): id is string => typeof id === 'string') : [],
+    preferOriginal: record.preferOriginal !== false,
     coverChoice: numberValue(record.coverChoice, -1),
     warnings: Array.isArray(record.warnings)
       ? record.warnings.filter(
@@ -333,6 +345,60 @@ export const bookLibraryService = {
     });
   },
 
+  async getBookIntroPlan(bookId: string): Promise<BookIntroPlan | null> {
+    if (!nativeLibrary?.getBookIntroPlan) return null;
+    try {
+      const result = await nativeLibrary.getBookIntroPlan(bookId);
+      if (!result) return null;
+      const record = asRecord(result);
+      const introSections = Array.isArray(record.introSections)
+        ? record.introSections.map(item => {
+            const sec = asRecord(item);
+            return {
+              chapterId: stringValue(sec.chapterId),
+              chapterOrdinal: Math.max(0, Math.floor(numberValue(sec.chapterOrdinal))),
+              title: stringValue(sec.title, 'Introduction'),
+              kind: (stringValue(sec.kind) === 'written_intro'
+                ? 'written_intro'
+                : 'front_matter') as 'front_matter' | 'written_intro',
+              wordCount: Math.max(0, Math.floor(numberValue(sec.wordCount))),
+            };
+          })
+        : [];
+      return {
+        bookId: stringValue(record.bookId, bookId),
+        hasIntro: Boolean(record.hasIntro),
+        storyStartChapterIndex: Math.max(
+          0,
+          Math.floor(numberValue(record.storyStartChapterIndex)),
+        ),
+        storyStartChapterId: stringValue(record.storyStartChapterId),
+        storyStartChapterTitle: stringValue(record.storyStartChapterTitle, 'Chapter 1'),
+        storyStartSentenceIndex: Math.max(
+          0,
+          Math.floor(numberValue(record.storyStartSentenceIndex)),
+        ),
+        skippedFrontMatterTitles: Array.isArray(record.skippedFrontMatterTitles)
+          ? record.skippedFrontMatterTitles.map(v => String(v)).filter(Boolean)
+          : [],
+        writtenIntroTitles: Array.isArray(record.writtenIntroTitles)
+          ? record.writtenIntroTitles.map(v => String(v)).filter(Boolean)
+          : [],
+        hasWrittenIntro: Boolean(record.hasWrittenIntro),
+        shortIntroText: stringValue(record.shortIntroText),
+        estimatedDurationSec: Math.max(
+          0,
+          Math.floor(numberValue(record.estimatedDurationSec)),
+        ),
+        sourceWordCount: Math.max(0, Math.floor(numberValue(record.sourceWordCount))),
+        shortWordCount: Math.max(0, Math.floor(numberValue(record.shortWordCount))),
+        introSections,
+      };
+    } catch {
+      return null;
+    }
+  },
+
   async getChapterPage(
     bookId: string,
     chapterId: string,
@@ -345,6 +411,27 @@ export const bookLibraryService = {
         offset,
       ),
     );
+  },
+  async getSentencePageOffset(
+    bookId: string,
+    chapterId: string,
+    sentenceIndex: number,
+  ): Promise<number | null> {
+    if (!nativeLibrary?.getSentencePageOffset) {
+      return null;
+    }
+    try {
+      const value = await nativeLibrary.getSentencePageOffset(
+        bookId,
+        chapterId,
+        sentenceIndex,
+      );
+      return typeof value === 'number' && Number.isFinite(value)
+        ? Math.max(0, Math.floor(value))
+        : null;
+    } catch {
+      return null;
+    }
   },
   async updateSentencesBatch(
     updates: Array<{ id: string; normalizedText: string }>,
@@ -432,6 +519,12 @@ export const bookLibraryService = {
   BookImportService &
   BookPreparationService & {
     subscribe(listener: (progress: BookImportProgress) => void): () => void;
+    getSentencePageOffset(
+      bookId: string,
+      chapterId: string,
+      sentenceIndex: number,
+    ): Promise<number | null>;
+    getBookIntroPlan(bookId: string): Promise<BookIntroPlan | null>;
   };
 
 function requirePreparationLibrary(): NativeBookLibrary {

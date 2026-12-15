@@ -58,9 +58,45 @@ describe('narrationPlayerService', () => {
     let state = await narrationPlayerService.getPlayerState();
     expect(state.sentenceIndex).toBe(4);
 
+    await narrationPlayerService.nextSentence();
+    await narrationPlayerService.nextSentence();
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.sentenceIndex).toBe(6);
+
+    await narrationPlayerService.prevSentence();
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.sentenceIndex).toBe(5);
+
     await narrationPlayerService.seekSentence(-5);
     state = await narrationPlayerService.getPlayerState();
     expect(state.sentenceIndex).toBe(0);
+
+    await narrationPlayerService.prevSentence();
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.sentenceIndex).toBe(0);
+  });
+
+  it('supports 10s skipTime, seekTime, and playAtTime in fallback mode', async () => {
+    await narrationPlayerService.playAtTime('book-1', 'chap-1', 15000);
+    let state = await narrationPlayerService.getPlayerState();
+    expect(state.state).toBe('playing');
+    expect(state.positionMs).toBe(15000);
+
+    await narrationPlayerService.skipTime(-10000);
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.positionMs).toBe(5000);
+
+    await narrationPlayerService.skipTime(10000);
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.positionMs).toBe(15000);
+
+    await narrationPlayerService.skipTime(-30000);
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.positionMs).toBe(0);
+
+    await narrationPlayerService.seekTime(42000);
+    state = await narrationPlayerService.getPlayerState();
+    expect(state.positionMs).toBe(42000);
   });
 
   it('clamps variable playback speed within 0.75x and 2.0x', async () => {
@@ -92,5 +128,24 @@ describe('narrationPlayerService', () => {
     await narrationPlayerService.setSleepTimer('off');
     state = await narrationPlayerService.getPlayerState();
     expect(state.isSleepTimerActive).toBe(false);
+  });
+
+  it('persists voice, expression, and multiVoice config even while idle', async () => {
+    const events: PlayerState[] = [];
+    const unsub = narrationPlayerService.subscribe(s => events.push(s));
+
+    await narrationPlayerService.setEngineConfig('bm_george', 'expressive', false);
+    const state = await narrationPlayerService.getPlayerState();
+
+    expect(state.voiceId).toBe('bm_george');
+    expect(state.expression).toBe('expressive');
+    expect(state.multiVoice).toBe(false);
+    expect(events[events.length - 1]).toMatchObject({
+      voiceId: 'bm_george',
+      expression: 'expressive',
+      multiVoice: false,
+    });
+
+    unsub();
   });
 });

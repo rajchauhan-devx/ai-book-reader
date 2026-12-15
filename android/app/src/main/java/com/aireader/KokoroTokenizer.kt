@@ -96,34 +96,33 @@ internal class KokoroTokenizer(context: Context? = null, configFile: File? = nul
    * Encodes English text into token IDs.
    * If text is raw English words, it converts them through KokoroPhonemizer to IPA phonemes first.
    */
-  fun encode(text: String): LongArray {
+  fun encode(text: String): LongArray = encodeChunks(text).single()
+
+  // Count sounds after expansion. Preserve every chunk in one sentence's WAV.
+  fun encodeChunks(text: String, british: Boolean = false): List<LongArray> {
     val cleaned = text.trim()
-    if (cleaned.isEmpty()) {
-      return longArrayOf(PAD_TOKEN, PAD_TOKEN)
-    }
-
-    // Convert English text to Kokoro IPA phonemes
-    val phonemes = KokoroPhonemizer.phonemize(cleaned, appContext)
-    val targetString = if (phonemes.isNotEmpty()) phonemes else cleaned
-
-    val ids = ArrayList<Long>(MAX_TOKENS + 2)
-    ids.add(PAD_TOKEN)
-
-    var count = 0
-    for (ch in targetString) {
-      if (count >= MAX_TOKENS) break
-      val id = vocab[ch]
-      if (id != null) {
-        ids.add(id)
-        count++
-      } else if (ch.isWhitespace()) {
-        ids.add(vocab[' '] ?: 16L)
-        count++
+    val sounds = KokoroPhonemizer.phonemize(cleaned, appContext, british).ifEmpty { cleaned }
+    val ids = sounds.mapNotNull { ch -> vocab[ch] ?: if (ch.isWhitespace()) vocab[' '] ?: 16L else null }
+    val chunks = mutableListOf<LongArray>()
+    var start = 0
+    do {
+      var end = minOf(start + MAX_TOKENS, ids.size)
+      if (end < ids.size) {
+        val floor = start + MAX_TOKENS / 2
+        for (marks in listOf(".!?…", ";:", ",—", " ")) {
+          val point = (end - 1 downTo floor).firstOrNull { i -> marks.any { vocab[it] == ids[i] } }
+          if (point != null) {
+            end = point + 1
+            break
+          }
+        }
       }
-    }
-
-    ids.add(PAD_TOKEN)
-    return ids.toLongArray()
+      chunks.add(LongArray(end - start + 2) { i ->
+        if (i == 0 || i > end - start) PAD_TOKEN else ids[start + i - 1]
+      })
+      start = end
+    } while (start < ids.size)
+    return chunks
   }
 
   fun getVocabSize(): Int = vocab.size

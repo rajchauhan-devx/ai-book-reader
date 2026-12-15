@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.aireader.library.BookCoverStore
 import com.aireader.library.BookEntity
 import com.aireader.library.BookPreparation
 import com.aireader.library.LibraryActions
@@ -39,8 +40,10 @@ class BookLibraryModule(
     private const val EVENT_NAME = "BookImportProgress"
     private const val MAX_SOURCE_BYTES = 250L * 1024L * 1024L
     private const val STORAGE_RESERVE_BYTES = 64L * 1024L * 1024L
-    // A bridge reload must not race cleanup against the old instance's import.
-    private val libraryExecutor = Executors.newSingleThreadExecutor()
+    // Serialize mutations while keeping library/chapter reads responsive and concurrent.
+    private val mutationExecutor = Executors.newSingleThreadExecutor()
+    private val readExecutor = Executors.newFixedThreadPool(2)
+    private val startupRecoveryDone = AtomicBoolean(false)
   }
 
   private data class DocumentMetadata(
@@ -49,7 +52,8 @@ class BookLibraryModule(
     val mimeType: String,
   )
 
-  private val executor = libraryExecutor
+  private val executor = mutationExecutor
+  private val readerExecutor = readExecutor
   private val database by lazy { LibraryDatabase.get(reactApplicationContext) }
   private val cancelled = AtomicBoolean(false)
   private val importing = AtomicBoolean(false)
@@ -194,6 +198,7 @@ class BookLibraryModule(
         stagingFile = null
 
         val now = System.currentTimeMillis()
+        val parsedMeta = parseMetadataFromFileName(metadata.name)
         val book = BookEntity().apply {
           id = bookId
           sourceSha256 = sha256
@@ -202,8 +207,8 @@ class BookLibraryModule(
           mimeType = metadata.mimeType
           this.format = format
           sourceSizeBytes = storedFile.length()
-          title = titleFromFileName(metadata.name)
-          author = "Unknown author"
+          title = parsedMeta.first
+          author = parsedMeta.second
           importState = "queued"
           preparationId = UUID.randomUUID().toString()
           preparationMessage = "Waiting to prepare text"
@@ -252,12 +257,19 @@ class BookLibraryModule(
 
   @ReactMethod
   fun listBooks(promise: Promise) {
-    executor.execute {
+    readerExecutor.execute {
       try {
-        recoverInterruptedImports()
-        BookPreparation.recover(reactApplicationContext)
+        if (startupRecoveryDone.compareAndSet(false, true)) {
+          synchronized(this@BookLibraryModule) {
+            recoverInterruptedImports()
+            BookPreparation.recover(reactApplicationContext)
+          }
+        }
+        val dao = database.libraryDao()
         val result = Arguments.createArray()
-        database.libraryDao().listBooks().forEach { result.pushMap(bookMap(it, false)) }
+        dao.listBooks().forEach {
+          result.pushMap(bookMap(BookCoverStore.ensureCoverIfMissing(reactApplicationContext, it, dao), false))
+        }
         promise.resolve(result)
       } catch (error: Exception) {
         promise.reject("LIBRARY_READ_FAILED", "Your library could not be opened.", error)
@@ -267,9 +279,10 @@ class BookLibraryModule(
 
   @ReactMethod
   fun getBook(bookId: String, promise: Promise) {
-    executor.execute {
+    readerExecutor.execute {
       try {
-        val book = database.libraryDao().getBook(bookId)
+        val dao = database.libraryDao()
+        val book = dao.getBook(bookId)?.let { BookCoverStore.ensureCoverIfMissing(reactApplicationContext, it, dao) }
         promise.resolve(book?.let { bookMap(it, false) })
       } catch (error: Exception) {
         promise.reject("LIBRARY_READ_FAILED", "That book could not be opened.", error)
@@ -299,7 +312,7 @@ class BookLibraryModule(
 
   @ReactMethod
   fun getReadingPosition(bookId: String, promise: Promise) {
-    executor.execute {
+    readerExecutor.execute {
       try {
         val position = database.libraryDao().getReadingPosition(bookId)
         promise.resolve(position?.let(::readingPositionMap))
@@ -335,8 +348,21 @@ class BookLibraryModule(
   }
 
   @ReactMethod
+  fun getBookIntroPlan(bookId: String, promise: Promise) {
+    readerExecutor.execute {
+      try {
+        requirePreparedBook(bookId)
+        val plan = com.aireader.library.BookIntroAnalyzer.analyzeBook(database.libraryDao(), bookId)
+        promise.resolve(plan?.let(::bookIntroPlanMap))
+      } catch (error: Exception) {
+        promise.reject("INTRO_PLAN_ERROR", "Book introduction details could not be loaded.", error)
+      }
+    }
+  }
+
+  @ReactMethod
   fun listChapters(bookId: String, promise: Promise) {
-    executor.execute {
+    readerExecutor.execute {
       try {
         requirePreparedBook(bookId)
         val result = Arguments.createArray()
@@ -355,7 +381,7 @@ class BookLibraryModule(
 
   @ReactMethod
   fun getChapterPage(bookId: String, chapterId: String, offset: Double, promise: Promise) {
-    executor.execute {
+    readerExecutor.execute {
       try {
         requirePreparedBook(bookId)
         require(offset.isFinite() && offset >= 0 && offset <= Int.MAX_VALUE && offset % 1.0 == 0.0)
@@ -364,26 +390,36 @@ class BookLibraryModule(
         val total = dao.countBlocks(chapterId)
         val start = offset.toInt().coerceAtMost(total)
         val blocks = dao.getBlocks(chapterId, start, 24)
+        val sentencesByBlock = if (blocks.isEmpty()) {
+          emptyMap()
+        } else {
+          dao.blocksSentences(blocks.map { it.id }).groupBy { it.blockId }
+        }
+        var runningSentenceStart = if (blocks.isEmpty()) 0 else dao.countSentencesBeforeBlock(chapterId, blocks.first().ordinal)
         val result = Arguments.createArray()
-        blocks.forEach { block -> result.pushMap(Arguments.createMap().apply {
-          putString("id", block.id); putString("text", block.text)
-          putString("kind", block.kind); putString("sourceAnchor", block.sourceAnchor)
-          putInt("ordinal", block.ordinal)
-          val sentenceStart = dao.countSentencesBeforeBlock(chapterId, block.ordinal)
-          putInt("sentenceStartIndex", sentenceStart)
-          putArray("sentences", Arguments.createArray().apply {
-            dao.blockSentences(block.id).forEach { sentence ->
-              pushMap(Arguments.createMap().apply {
-                putString("id", sentence.id)
-                putString("text", sentence.text)
-                putString("normalizedText", sentence.normalizedText)
-                putString("sourceAnchor", sentence.sourceAnchor)
-                putInt("ordinal", sentence.ordinal)
-                putInt("index", sentenceStart + sentence.ordinal)
-              })
-            }
+        blocks.forEach { block ->
+          val blockSentences = sentencesByBlock[block.id].orEmpty()
+          val sentenceStart = runningSentenceStart
+          runningSentenceStart += blockSentences.size
+          result.pushMap(Arguments.createMap().apply {
+            putString("id", block.id); putString("text", block.text)
+            putString("kind", block.kind); putString("sourceAnchor", block.sourceAnchor)
+            putInt("ordinal", block.ordinal)
+            putInt("sentenceStartIndex", sentenceStart)
+            putArray("sentences", Arguments.createArray().apply {
+              blockSentences.forEach { sentence ->
+                pushMap(Arguments.createMap().apply {
+                  putString("id", sentence.id)
+                  putString("text", sentence.text)
+                  putString("normalizedText", sentence.normalizedText)
+                  putString("sourceAnchor", sentence.sourceAnchor)
+                  putInt("ordinal", sentence.ordinal)
+                  putInt("index", sentenceStart + sentence.ordinal)
+                })
+              }
+            })
           })
-        }) }
+        }
         promise.resolve(Arguments.createMap().apply {
           putString("chapterId", chapter.id); putString("chapterTitle", chapter.title)
           putInt("offset", start); putInt("totalBlocks", total); putArray("blocks", result)
@@ -392,6 +428,26 @@ class BookLibraryModule(
         })
       } catch (error: Exception) {
         promise.reject("BOOK_TEXT_UNAVAILABLE", "This text could not be loaded. Return to the book and try again.", error)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun getSentencePageOffset(bookId: String, chapterId: String, sentenceIndex: Double, promise: Promise) {
+    readerExecutor.execute {
+      try {
+        requirePreparedBook(bookId)
+        val dao = database.libraryDao()
+        val total = dao.countChapterSentences(chapterId)
+        if (total <= 0) {
+          promise.resolve(0)
+          return@execute
+        }
+        val clamped = sentenceIndex.toInt().coerceIn(0, total - 1)
+        val blockOrdinal = dao.blockOrdinalForSentence(chapterId, clamped) ?: 0
+        promise.resolve((blockOrdinal / 24) * 24)
+      } catch (error: Exception) {
+        promise.reject("BOOK_TEXT_UNAVAILABLE", "This text location could not be resolved.", error)
       }
     }
   }
@@ -613,6 +669,8 @@ class BookLibraryModule(
     if (bookRoot.exists() && !bookRoot.deleteRecursively()) {
       throw ImportFailure("BOOK_REMOVE_FAILED", "The private book copy could not be removed. Please retry.")
     }
+    com.aireader.library.RecordedNarration.preferences(reactApplicationContext).edit()
+      .remove("original-$bookId").remove("clip-$bookId").remove("chapter-$bookId").remove("offset-$bookId").apply()
   }
 
   private fun checkCancelled() {
@@ -648,13 +706,43 @@ class BookLibraryModule(
     .take(180)
     .ifEmpty { "Untitled book" }
 
-  private fun titleFromFileName(value: String): String = value
-    .replace(Regex("(?i)\\.(epub|pdf|txt)$"), "")
-    .replace(Regex("[_-]+"), " ")
-    .replace(Regex("\\s+"), " ")
-    .trim()
-    .take(120)
-    .ifEmpty { "Untitled book" }
+  private fun parseMetadataFromFileName(value: String): Pair<String, String> {
+    var stem = value
+      .replace(Regex("(?i)\\.(epub|pdf|txt)$"), "")
+      .replace(Regex("[_]+"), " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
+
+    var extractedAuthor = "Unknown author"
+    val bracketAuthor = Regex("""\s*\[([^\[\]]{2,80})]\s*$""").find(stem)
+    if (bracketAuthor != null) {
+      extractedAuthor = bracketAuthor.groupValues[1].trim()
+      stem = stem.removeRange(bracketAuthor.range).trim()
+    }
+
+    // Clean leading Calibre/archive numbering tags like "#03.50 "
+    stem = stem.replace(Regex("""^#\d+(?:\.\d+)?\s+"""), "").trim()
+
+    // Restore trailing article inversion: "Mirror of Infinite Endings, The" -> "The Mirror of Infinite Endings"
+    val trailingArticle = Regex("""^(.+),\s+(The|An|A)$""", RegexOption.IGNORE_CASE).matchEntire(stem)
+    if (trailingArticle != null) {
+      stem = "${trailingArticle.groupValues[2]} ${trailingArticle.groupValues[1]}".trim()
+    }
+
+    val cleanTitle = stem
+      .replace(Regex("\\s+"), " ")
+      .trim()
+      .take(120)
+      .ifEmpty { "Untitled book" }
+
+    val cleanAuthor = extractedAuthor
+      .replace(Regex("\\s+"), " ")
+      .trim()
+      .take(120)
+      .ifEmpty { "Unknown author" }
+
+    return cleanTitle to cleanAuthor
+  }
 
   private fun selectionMap(uri: Uri, metadata: DocumentMetadata): WritableMap =
     Arguments.createMap().apply {
@@ -670,6 +758,10 @@ class BookLibraryModule(
       putString("title", book.title)
       putString("author", book.author)
       putString("genre", book.genre)
+      val recorded = com.aireader.library.RecordedNarration.clips(reactApplicationContext, book, database.libraryDao())
+      putBoolean("hasRecordedNarration", recorded.isNotEmpty())
+      putArray("recordedChapterIds", Arguments.createArray().apply { recorded.map { it.chapter }.distinct().forEach { pushString(it) } })
+      putBoolean("preferOriginal", com.aireader.library.RecordedNarration.preferences(reactApplicationContext).getBoolean("original-" + book.id, true))
       putString("format", book.format)
       putString("mimeType", book.mimeType)
       putString("sourceFileName", book.sourceFileName)
@@ -686,6 +778,15 @@ class BookLibraryModule(
       putInt("previewBlockOffset", book.previewBlockOffset)
       putArray("warnings", Arguments.createArray().apply { book.parsingWarnings?.split('\n')?.filter { it.isNotBlank() }?.forEach { pushString(it) } })
       putInt("progressPercent", book.progressPercent)
+      if (book.parserVersion != null) {
+        val key = "length:" + book.sourceSha256 + ":" + book.parserVersion
+        val prefs = ReadingTime.prefs(reactApplicationContext)
+        val length = prefs.getLong(key, 0).takeIf { it > 0 } ?: database.libraryDao().characterCount(book.id).also {
+          if (it > 0) prefs.edit().putLong(key, it).apply()
+        }
+        // About six printed characters per word, at 155 words per minute.
+        putDouble("estimatedMinutes", length / 930.0)
+      }
       putString("failureCode", book.failureCode)
       putString("failureMessage", book.failureMessage)
       putDouble("createdAt", book.createdAt.toDouble())
@@ -701,6 +802,38 @@ class BookLibraryModule(
       putInt("sentenceIndex", position.sentenceIndex)
       putDouble("audioOffsetMs", position.audioOffsetMs.toDouble())
       putDouble("updatedAt", position.updatedAt.toDouble())
+    }
+
+  private fun bookIntroPlanMap(plan: com.aireader.library.BookIntroPlan): WritableMap =
+    Arguments.createMap().apply {
+      putString("bookId", plan.bookId)
+      putBoolean("hasIntro", plan.hasIntro)
+      putInt("storyStartChapterIndex", plan.storyStartChapterIndex)
+      putString("storyStartChapterId", plan.storyStartChapterId)
+      putString("storyStartChapterTitle", plan.storyStartChapterTitle)
+      putInt("storyStartSentenceIndex", plan.storyStartSentenceIndex)
+      putBoolean("hasWrittenIntro", plan.hasWrittenIntro)
+      putString("shortIntroText", plan.shortIntroText)
+      putInt("estimatedDurationSec", plan.estimatedDurationSec)
+      putInt("sourceWordCount", plan.sourceWordCount)
+      putInt("shortWordCount", plan.shortWordCount)
+      putArray("skippedFrontMatterTitles", Arguments.createArray().apply {
+        plan.skippedFrontMatterTitles.forEach { pushString(it) }
+      })
+      putArray("writtenIntroTitles", Arguments.createArray().apply {
+        plan.writtenIntroTitles.forEach { pushString(it) }
+      })
+      putArray("introSections", Arguments.createArray().apply {
+        plan.introSections.forEach { sec ->
+          pushMap(Arguments.createMap().apply {
+            putString("chapterId", sec.chapterId)
+            putInt("chapterOrdinal", sec.chapterOrdinal)
+            putString("title", sec.title)
+            putString("kind", sec.kind)
+            putInt("wordCount", sec.wordCount)
+          })
+        }
+      })
     }
 
   private fun emitProgress(

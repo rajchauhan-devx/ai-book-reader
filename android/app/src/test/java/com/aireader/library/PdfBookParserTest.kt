@@ -82,4 +82,19 @@ class PdfBookParserTest {
     assertEquals(1, paragraphs.size)
     assertEquals("He had an appointment with Mr. Raj at five in the evening.", paragraphs[0])
   }
+
+  @Test
+  fun testComputeCoverDimensionsPreservesAspectRatioWithinBounds() {
+    val portrait = PdfBookParser.computeCoverDimensions(612, 792)
+    assertEquals(900 to 1165, portrait)
+
+    val landscape = PdfBookParser.computeCoverDimensions(842, 595)
+    assertEquals(900 to 636, landscape)
+
+    val huge = PdfBookParser.computeCoverDimensions(3000, 4200)
+    assertEquals(900 to 1260, huge)
+
+    assertEquals(null, PdfBookParser.computeCoverDimensions(0, 792))
+    assertEquals(null, PdfBookParser.computeCoverDimensions(612, -1))
+  }
 }

@@ -129,6 +129,33 @@ class LibraryMigrationTest {
     assertTrue(updated.parsingWarnings!!.contains("reset"));assertNull(dao.getReadingPosition(bookId))
   }
 
+  @Test fun preparationKeepsLocationsRestoredFromAnArchive() {
+    val dao = database.libraryDao()
+    val parsed = document()
+    val chapter = parsed.chapters[1]
+    val savedBook = dao.getBook(bookId)!!.apply {
+      previewChapterId = chapter.id
+      previewBlockOffset = 1
+      progressPercent = 63
+    }
+    dao.updateBookFromBackup(savedBook)
+    dao.saveReadingPosition(ReadingPositionEntity().apply {
+      this.bookId = this@LibraryMigrationTest.bookId
+      chapterId = chapter.id
+      sentenceIndex = 0
+    })
+    val token = UUID.randomUUID().toString()
+    dao.queuePreparation(bookId, token)
+    PreparedBookStore.commit(database, bookId, token, parsed) {}
+
+    val reopened = dao.getBook(bookId)!!
+    assertEquals("ready", reopened.importState)
+    assertEquals(chapter.id, reopened.previewChapterId)
+    assertEquals(1, reopened.previewBlockOffset)
+    assertEquals(63, reopened.progressPercent)
+    assertEquals(chapter.id, dao.getReadingPosition(bookId)?.chapterId)
+  }
+
   @Test fun interruptedReprocessingRetainsOldText() {
     val dao=database.libraryDao();val token=UUID.randomUUID().toString()
     dao.queuePreparation(bookId,token);PreparedBookStore.commit(database,bookId,token,document()) {}

@@ -74,6 +74,34 @@ function errorMessage(error: unknown): string {
   return 'The book could not be imported.';
 }
 
+function booksMatch(prev: Book[], next: Book[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.title !== b.title ||
+      a.author !== b.author ||
+      a.genre !== b.genre ||
+      a.progress !== b.progress ||
+      a.importState !== b.importState ||
+      a.preparationProgress !== b.preparationProgress ||
+      a.preparationMessage !== b.preparationMessage ||
+      a.parserVersion !== b.parserVersion ||
+      a.coverChoice !== b.coverChoice ||
+      a.cover.imageUri !== b.cover.imageUri ||
+      a.lastOpenedAt !== b.lastOpenedAt ||
+      a.updatedAt !== b.updatedAt ||
+      a.failureCode !== b.failureCode ||
+      a.hasRecordedNarration !== b.hasRecordedNarration
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function LibraryProvider({ children }: { children: React.ReactNode }) {
   const [books, setBooks] = useState<Book[]>([]);
   const [categories, setCategories] = useState<string[]>([DEFAULT_CATEGORY]);
@@ -116,7 +144,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     try {
       const storedBooks = await bookLibraryService.listBooks();
       if (atRevision === revision.current) {
-        setBooks(storedBooks);
+        setBooks(current => (booksMatch(current, storedBooks) ? current : storedBooks));
         setError(null);
       }
     } catch (reason) {

@@ -1,5 +1,6 @@
 import {
   integerToWords,
+  normalizeKokoroNarrationText,
   normalizeNarrationText,
 } from '../src/services/textNormalizer';
 
@@ -60,9 +61,20 @@ describe('normalizeNarrationText', () => {
     );
   });
 
-  it('converts symbols and pauses', () => {
+  it('converts symbols and pauses cleanly for standard vs Kokoro narration', () => {
     expect(normalizeNarrationText('Apples & oranges—both are good...')).toBe(
       'Apples and oranges, both are good,',
+    );
+    expect(normalizeKokoroNarrationText('Apples & oranges—both are good...')).toBe(
+      'Apples and oranges — both are good…',
+    );
+  });
+
+  it('expands clock times, comma numbers, decimal percentages, and Roman numerals', () => {
+    expect(
+      normalizeKokoroNarrationText('By 7:30 p.m., Chapter IV cost $1,250 at 50.5%.'),
+    ).toBe(
+      'By seven thirty P M, Chapter four cost one thousand two hundred fifty dollars at fifty point five percent.',
     );
   });
 
@@ -94,5 +106,11 @@ describe('normalizeNarrationText', () => {
     expect(
       normalizeNarrationText('They\'l stil be waiting by the smal wal.')
     ).toBe('They\'ll still be waiting by the small wall.');
+  });
+
+  it('expands Unicode typographic ligatures into clean ASCII letters', () => {
+    expect(
+      normalizeNarrationText('The \uFB01rst \uFB02ight o\uFB00ered an o\uFB03ce wa\uFB04e.')
+    ).toBe('The first flight offered an office waffle.');
   });
 });

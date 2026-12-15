@@ -67,6 +67,7 @@ export type NarrationPreferences = {
   voiceId: KokoroVoiceId;
   expression: string;
   speed: number;
+  multiVoice: boolean;
 };
 
 const PREFS_KEY = '@ai-book-reader/narration-preferences';
@@ -104,6 +105,7 @@ export const defaultNarrationPreferences: NarrationPreferences = {
   voiceId: 'af_heart',
   expression: 'natural',
   speed: 1.0,
+  multiVoice: true,
 };
 
 const nativeEngine = NativeModules.NarrationEngine;
@@ -114,22 +116,25 @@ class NarrationPipelineService {
     ? new NativeEventEmitter(nativeEngine)
     : null;
 
-  async getPreferences(): Promise<NarrationPreferences> {
+  async getPreferences(bookId?: string): Promise<NarrationPreferences> {
     try {
-      const raw = await AsyncStorage.getItem(PREFS_KEY);
+      const raw = (bookId ? await AsyncStorage.getItem(PREFS_KEY + ':' + bookId) : null)
+        ?? await AsyncStorage.getItem(PREFS_KEY);
       if (!raw) return defaultNarrationPreferences;
       const parsed = JSON.parse(raw) as Partial<NarrationPreferences>;
       return {
         voiceId:
           parsed.voiceId && kokoroTtsService.isValidVoice(parsed.voiceId)
             ? (parsed.voiceId as KokoroVoiceId)
-            : 'af_bella',
+            : 'af_heart',
         expression:
-          typeof parsed.expression === 'string' ? parsed.expression : 'natural',
+          typeof parsed.expression === 'string' && ['calm', 'natural', 'expressive'].includes(parsed.expression) ? parsed.expression : 'natural',
         speed:
-          typeof parsed.speed === 'number' && Number.isFinite(parsed.speed)
+          typeof parsed.speed === 'number' && parsed.speed >= 0.75 && parsed.speed <= 2
             ? parsed.speed
             : 1.0,
+        multiVoice:
+          typeof parsed.multiVoice === 'boolean' ? parsed.multiVoice : true,
       };
     } catch {
       return defaultNarrationPreferences;
@@ -138,8 +143,9 @@ class NarrationPipelineService {
 
   async savePreferences(
     patch: Partial<NarrationPreferences>,
+    bookId?: string,
   ): Promise<NarrationPreferences> {
-    const current = await this.getPreferences();
+    const current = await this.getPreferences(bookId);
     const updated: NarrationPreferences = {
       voiceId:
         patch.voiceId && kokoroTtsService.isValidVoice(patch.voiceId)
@@ -147,8 +153,9 @@ class NarrationPipelineService {
           : current.voiceId,
       expression: patch.expression ?? current.expression,
       speed: patch.speed ?? current.speed,
+      multiVoice: patch.multiVoice ?? current.multiVoice,
     };
-    await AsyncStorage.setItem(PREFS_KEY, JSON.stringify(updated));
+    await AsyncStorage.setItem(bookId ? PREFS_KEY + ':' + bookId : PREFS_KEY, JSON.stringify(updated));
     return updated;
   }
 
@@ -184,7 +191,7 @@ class NarrationPipelineService {
         isComplete: false,
       };
     }
-    const resolvedVoice = voiceId ?? (await this.getPreferences()).voiceId;
+    const resolvedVoice = voiceId ?? (await this.getPreferences(bookId)).voiceId;
     try {
       const result = await nativeEngine.getChapterAudioStatus(
         bookId,
@@ -215,13 +222,15 @@ class NarrationPipelineService {
     sentenceIndex: number,
     voiceId?: string,
     expression?: string,
+    multiVoice?: boolean,
   ): Promise<SentenceAudioResult> {
     if (!nativeEngine?.generateSentenceAudio) {
       throw new Error('Narration generation is unavailable in this environment.');
     }
-    const prefs = await this.getPreferences();
+    const prefs = await this.getPreferences(bookId);
     const resolvedVoice = voiceId ?? prefs.voiceId;
     const resolvedExpr = expression ?? prefs.expression;
+    const resolvedMultiVoice = multiVoice ?? prefs.multiVoice;
 
     const result = await nativeEngine.generateSentenceAudio(
       bookId,
@@ -229,6 +238,7 @@ class NarrationPipelineService {
       sentenceIndex,
       resolvedVoice,
       resolvedExpr,
+      resolvedMultiVoice,
     );
     return {
       audioPath: typeof result.audioPath === 'string' ? result.audioPath : null,
@@ -243,18 +253,21 @@ class NarrationPipelineService {
     chapterId: string,
     voiceId?: string,
     expression?: string,
+    multiVoice?: boolean,
   ): Promise<boolean> {
     if (!nativeEngine?.prepareChapterAudio) {
       throw new Error('Background narration worker is unavailable.');
     }
-    const prefs = await this.getPreferences();
+    const prefs = await this.getPreferences(bookId);
     const resolvedVoice = voiceId ?? prefs.voiceId;
     const resolvedExpr = expression ?? prefs.expression;
+    const resolvedMultiVoice = multiVoice ?? prefs.multiVoice;
     return await nativeEngine.prepareChapterAudio(
       bookId,
       chapterId,
       resolvedVoice,
       resolvedExpr,
+      resolvedMultiVoice,
     );
   }
 

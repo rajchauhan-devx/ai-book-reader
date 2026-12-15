@@ -10,11 +10,9 @@ import androidx.work.Data
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.aireader.KokoroOnnxEngine
-import com.aireader.ModelPackCatalog
 import com.aireader.ModelPackStore
-import com.aireader.WavAudio
+import com.aireader.NarrationEngineModule
 import com.aireader.library.LibraryDatabase
-import java.io.File
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
@@ -33,10 +31,12 @@ class ChapterNarrationWorker(context: Context, parameters: WorkerParameters) : W
     val chapterId = inputData.getString("chapterId") ?: return Result.failure()
     val voiceId = inputData.getString("voiceId") ?: "af_heart"
     val expression = inputData.getString("expression") ?: "natural"
+    val multiVoice = inputData.getBoolean("multiVoice", true)
 
     val database = LibraryDatabase.get(applicationContext)
     val dao = database.libraryDao()
     val sentences = dao.chapterSentences(chapterId)
+    val blockKindMap = NarrationSynthesizer.buildBlockKindMap(dao.chapterBlocks(chapterId))
     val totalSentences = sentences.size
 
     if (totalSentences == 0) {
@@ -44,7 +44,7 @@ class ChapterNarrationWorker(context: Context, parameters: WorkerParameters) : W
       return Result.success()
     }
 
-    if (!store.isInstalled()) {
+    if (!store.isInstalled() && com.aireader.SpeechOptions.cloud(applicationContext, bookId) == null) {
       reportProgress("failed", bookId, chapterId, voiceId, 0, totalSentences, 0.0, "", "Kokoro voice model is not installed. Please download it in Model Setup.")
       return Result.failure()
     }
@@ -70,28 +70,19 @@ class ChapterNarrationWorker(context: Context, parameters: WorkerParameters) : W
         checkCancellation()
         checkDeviceHealth()
 
-        val normalized = if (sentence.normalizedText.isNotBlank()) {
-          TextNormalizer.normalize(sentence.normalizedText)
-        } else {
-          TextNormalizer.normalize(sentence.text)
-        }
-
-        if (normalized.isBlank()) {
-          readyCount++
-          continue
-        }
-
-        val cacheKey = cacheStore.computeCacheKey(
-          normalizedText = normalized,
-          modelPackId = "kokoro-82m",
-          modelVersion = ModelPackCatalog.PACK_VERSION,
-          voiceId = voiceProfile.id,
-          expression = expressionPreset.id,
+        val alreadyCached = NarrationSynthesizer.findValidCachedTarget(
+          cacheStore = cacheStore,
+          bookId = bookId,
+          chapterId = chapterId,
+          sentences = sentences,
+          blockKindMap = blockKindMap,
+          sentenceIndex = index,
+          baseVoiceId = voiceProfile.id,
+          baseExpression = expressionPreset.id,
+          multiVoiceEnabled = multiVoice,
         )
 
-        val targetFile = cacheStore.segmentFile(bookId, voiceProfile.id, chapterId, index, cacheKey)
-
-        if (cacheStore.isValidWav(targetFile)) {
+        if (alreadyCached != null) {
           readyCount++
           val progressFraction = readyCount.toDouble() / totalSentences.toDouble()
           reportProgress(
@@ -108,6 +99,22 @@ class ChapterNarrationWorker(context: Context, parameters: WorkerParameters) : W
           continue
         }
 
+        val resolved = NarrationSynthesizer.planAndResolveTarget(
+          cacheStore = cacheStore,
+          bookId = bookId,
+          chapterId = chapterId,
+          sentences = sentences,
+          blockKindMap = blockKindMap,
+          sentenceIndex = index,
+          baseVoiceId = voiceProfile.id,
+          baseExpression = expressionPreset.id,
+          multiVoiceEnabled = multiVoice,
+        )
+        if (resolved == null) {
+          readyCount++
+          continue
+        }
+
         val progressFraction = readyCount.toDouble() / totalSentences.toDouble()
         reportProgress(
           "generating",
@@ -121,27 +128,27 @@ class ChapterNarrationWorker(context: Context, parameters: WorkerParameters) : W
           "Generating sentence ${index + 1} of $totalSentences",
         )
 
-        val tempOutput = File(applicationContext.cacheDir, "narration-working/temp_${System.currentTimeMillis()}.wav")
-        tempOutput.parentFile?.mkdirs()
-
         if (engine == null) {
-          engine = KokoroOnnxEngine(store)
+          val mode = NarrationEngineModule.readPerformanceMode(applicationContext)
+          engine = KokoroOnnxEngine(store, NarrationEngineModule.threadsForMode(mode))
         }
-        val generated = engine.generate(
-          text = normalized,
-          voiceId = voiceProfile.id,
-          speed = 1.0f,
-          isCancelled = { isStopped || Thread.currentThread().isInterrupted },
-          onProgress = { _, _ -> },
-        )
-        WavAudio.writeMonoPcm16(tempOutput, generated.samples)
 
-        if (cacheStore.isValidWav(tempOutput)) {
-          targetFile.parentFile?.mkdirs()
-          tempOutput.renameTo(targetFile)
+        val generatedFile = NarrationSynthesizer.synthesizeSentenceToCache(
+          engine = engine,
+          cacheStore = cacheStore,
+          bookId = bookId,
+          chapterId = chapterId,
+          sentences = sentences,
+          blockKindMap = blockKindMap,
+          sentenceIndex = index,
+          baseVoiceId = voiceProfile.id,
+          baseExpression = expressionPreset.id,
+          multiVoiceEnabled = multiVoice,
+          isCancelled = { isStopped || Thread.currentThread().isInterrupted },
+        )
+
+        if (generatedFile != null) {
           readyCount++
-        } else {
-          tempOutput.delete()
         }
       }
 

@@ -72,8 +72,14 @@ class BookPreparationWorker(context: Context, parameters: WorkerParameters) : Wo
         throw PreparationFailure("BOOK_STORAGE_LOW", "There is not enough free space to save the prepared text. Free storage and retry.")
       }
       dao.updatePreparation(bookId, token, 90, "Saving chapters and sentences")
-      newCover = document.cover?.let { BookCoverStore.save(it, root, token) }
-      if (document.cover != null && newCover == null) document = document.copy(warnings = document.warnings + "The embedded cover could not be decoded; a generated cover is shown instead.")
+      val hasRestoredCover = book.parserVersion == null && book.coverImagePath?.let { path ->
+        val existingCover = File(applicationContext.filesDir, path).canonicalFile
+        existingCover.parentFile == root && existingCover.isFile
+      } == true
+      if (!hasRestoredCover) {
+        newCover = document.cover?.let { BookCoverStore.save(it, root, token) }
+        if (document.cover != null && newCover == null) document = document.copy(warnings = document.warnings + "The embedded cover could not be decoded; a generated cover is shown instead.")
+      }
       val coverPath = newCover?.let { "books/$bookId/${it.name}" }
       PreparedBookStore.commit(database, bookId, token, document, coverPath, ::check)
       committed = true

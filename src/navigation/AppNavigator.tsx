@@ -1,14 +1,14 @@
 import React from 'react';
-import { StyleSheet, View } from 'react-native';
-import { Bookmark, Home, Library, Settings } from 'lucide-react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Bookmark, BookOpen, Settings } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   DarkTheme,
   DefaultTheme,
   NavigationContainer,
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
-import { HomeScreen } from '../screens/HomeScreen';
+import { createBottomTabNavigator, type BottomTabBarProps } from '@react-navigation/bottom-tabs';
 import { LibraryScreen } from '../screens/LibraryScreen';
 import { BookmarksScreen } from '../screens/BookmarksScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
@@ -27,69 +27,62 @@ import type { MainTabParamList, RootStackParamList } from '../types/navigation';
 const Stack = createNativeStackNavigator<RootStackParamList>();
 const Tabs = createBottomTabNavigator<MainTabParamList>();
 
-type TabIconProps = { color: string; size: number };
+const tabItems = {
+  Library: { label: 'Library', Icon: BookOpen },
+  Bookmarks: { label: 'Saved', Icon: Bookmark },
+  Settings: { label: 'Settings', Icon: Settings },
+} as const;
 
-function HomeTabIcon({ color, size }: TabIconProps) {
-  return <Home size={size} color={color} strokeWidth={2.1} />;
+function LibraryDock({ state, navigation }: BottomTabBarProps) {
+  const { colors } = useAppTheme();
+  const insets = useSafeAreaInsets();
+
+  return (
+    <View style={[styles.dockFrame, { backgroundColor: colors.canvas, paddingBottom: insets.bottom + 8 }]}>
+      <MiniPlayer />
+      <View style={[styles.dock, { backgroundColor: colors.tabBar }]}>
+        {state.routes.map((route, index) => {
+          const item = tabItems[route.name as keyof typeof tabItems];
+          const selected = state.index === index;
+          const color = selected ? colors.onAction : colors.inkMuted;
+          return (
+            <Pressable
+              key={route.key}
+              accessibilityRole="tab"
+              accessibilityLabel={item.label}
+              accessibilityState={{ selected }}
+              onPress={() => {
+                const event = navigation.emit({ type: 'tabPress', target: route.key, canPreventDefault: true });
+                if (!selected && !event.defaultPrevented) navigation.navigate(route.name);
+              }}
+              onLongPress={() => navigation.emit({ type: 'tabLongPress', target: route.key })}
+              style={[styles.tab, selected && { backgroundColor: colors.action }]}
+            >
+              <item.Icon size={20} color={color} strokeWidth={1.9} />
+              <Text style={[styles.tabLabel, { color }]} numberOfLines={1}>{item.label}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
 }
 
-function LibraryTabIcon({ color, size }: TabIconProps) {
-  return <Library size={size} color={color} strokeWidth={2.1} />;
-}
-
-function BookmarksTabIcon({ color, size }: TabIconProps) {
-  return <Bookmark size={size} color={color} strokeWidth={2.1} />;
-}
-
-function SettingsTabIcon({ color, size }: TabIconProps) {
-  return <Settings size={size} color={color} strokeWidth={2.1} />;
+function renderLibraryDock(props: BottomTabBarProps) {
+  return <LibraryDock {...props} />;
 }
 
 function MainTabs() {
-  const { colors } = useAppTheme();
-
   return (
-    <View style={styles.flex}>
-      <Tabs.Navigator
-        screenOptions={{
-          headerShown: false,
-          tabBarActiveTintColor: colors.brand,
-          tabBarInactiveTintColor: colors.inkMuted,
-          tabBarStyle: {
-            height: 72,
-            paddingTop: 8,
-            paddingBottom: 8,
-            backgroundColor: colors.tabBar,
-            borderTopColor: colors.border,
-          },
-          tabBarLabelStyle: { fontSize: 11, fontWeight: '700' },
-        }}
-      >
-        <Tabs.Screen
-          name="Home"
-          component={HomeScreen}
-          options={{ tabBarIcon: HomeTabIcon }}
-        />
-        <Tabs.Screen
-          name="Library"
-          component={LibraryScreen}
-          options={{ tabBarIcon: LibraryTabIcon }}
-        />
-        <Tabs.Screen
-          name="Bookmarks"
-          component={BookmarksScreen}
-          options={{ tabBarIcon: BookmarksTabIcon }}
-        />
-        <Tabs.Screen
-          name="Settings"
-          component={SettingsScreen}
-          options={{ tabBarIcon: SettingsTabIcon }}
-        />
-      </Tabs.Navigator>
-      <View style={styles.miniPlayer} pointerEvents="box-none">
-        <MiniPlayer />
-      </View>
-    </View>
+    <Tabs.Navigator
+      initialRouteName="Library"
+      screenOptions={{ headerShown: false }}
+      tabBar={renderLibraryDock}
+    >
+      <Tabs.Screen name="Library" component={LibraryScreen} />
+      <Tabs.Screen name="Bookmarks" component={BookmarksScreen} options={{ title: 'Saved' }} />
+      <Tabs.Screen name="Settings" component={SettingsScreen} />
+    </Tabs.Navigator>
   );
 }
 
@@ -132,12 +125,12 @@ export function AppNavigator() {
         <Stack.Screen
           name="ImportBook"
           component={ImportBookScreen}
-          options={{ title: 'Import book', presentation: 'modal' }}
+          options={{ headerShown: false, presentation: 'transparentModal', contentStyle: { backgroundColor: 'transparent' } }}
         />
         <Stack.Screen
           name="BookDetails"
           component={BookDetailsScreen}
-          options={{ title: 'Book details' }}
+          options={{ headerShown: false }}
         />
         <Stack.Screen
           name="Reader"
@@ -170,6 +163,8 @@ export function AppNavigator() {
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  miniPlayer: { position: 'absolute', left: 0, right: 0, bottom: 72 },
+  dockFrame: { paddingTop: 4, paddingHorizontal: 12 },
+  dock: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 6, borderRadius: 32 },
+  tab: { flex: 1, minHeight: 48, paddingVertical: 5, justifyContent: 'center', alignItems: 'center', gap: 2, borderRadius: 25 },
+  tabLabel: { fontSize: 11, fontWeight: '700' },
 });

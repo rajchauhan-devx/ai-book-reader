@@ -31,7 +31,7 @@ export function IconButton({icon: Icon, label, onPress, filled, size = 22}: Prop
       <Icon
         size={size}
         strokeWidth={2}
-        color={filled ? colors.white : colors.ink}
+        color={filled ? colors.onBrand : colors.ink}
       />
     </Pressable>
   );
@@ -46,4 +46,3 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
 });
-

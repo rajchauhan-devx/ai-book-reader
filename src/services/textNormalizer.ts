@@ -98,6 +98,12 @@ const ABBREVIATIONS: [RegExp, string][] = [
   [/\betc\./gi, 'etcetera.'],
   [/\be\.g\.,?\s*/gi, 'for example, '],
   [/\bi\.e\.,?\s*/gi, 'that is, '],
+  [/\bU\.S\.A\./gi, 'U S A'],
+  [/\bU\.S\./gi, 'U S'],
+  [/\bU\.K\./gi, 'U K'],
+  [/\bPh\.D\./gi, 'P H D'],
+  [/\ba\.m\./gi, 'A M'],
+  [/\bp\.m\./gi, 'P M'],
   [/\bapprox\.(?=\s|$)/gi, 'approximately'],
   [/\bdept\.(?=\s|$)/gi, 'department'],
 ];
@@ -114,7 +120,7 @@ export const ABBREVIATIONS_SET = new Set([
 export function fixUnspacedTitles(text: string): string {
   if (!text) return '';
   return text.replace(
-    /\b(Mr|Mrs|Ms|Miss|Dr|Prof|Capt|Col|Gen|Lt|Lieut|Sgt|Maj|Cmdr|Adm|Gov|Sen|Rep|Rev|Fr|Sr|Jr|St|vs|etc|approx|vol|chap|ch|sec|pp|p|no)\.([A-Za-z])/gi,
+    /\b(Mr|Mrs|Ms|Miss|Dr|Prof|Capt|Col|Gen|Lt|Lieut|Sgt|Maj|Cmdr|Adm|Gov|Sen|Rep|Rev|Fr|Sr|Jr|St|vs|etc|approx|vol|chap|ch|sec|pp|no)\.([A-Za-z])/gi,
     (_, title, nextChar) => {
       const formattedTitle = title.charAt(0).toUpperCase() + title.slice(1).toLowerCase();
       const formattedNext = nextChar.toUpperCase();
@@ -207,17 +213,65 @@ function yearToWords(year: number): string {
   return `${centuryWord} ${integerToWords(decade)}`;
 }
 
-/**
- * Expands numeric tokens, currencies, and decimals.
- */
+const MONARCH_NAMES = new Set([
+  'king', 'queen', 'henry', 'edward', 'george', 'richard',
+  'louis', 'charles', 'james', 'william', 'elizabeth', 'pope', 'john', 'paul',
+]);
+
+const ROMAN_VALUES: Record<string, number> = {
+  I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10,
+  XI: 11, XII: 12, XIII: 13, XIV: 14, XV: 15, XVI: 16, XVII: 17, XVIII: 18, XIX: 19, XX: 20,
+};
+
+function ordinalWord(n: number): string {
+  if (n < 20) {
+    const key = `${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'}`;
+    if (ORDINALS[key]) return ORDINALS[key];
+  }
+  const tens = Math.floor(n / 10);
+  const ones = n % 10;
+  if (ones === 0) {
+    const tensOrd = ['', '', 'twentieth', 'thirtieth', 'fortieth', 'fiftieth', 'sixtieth', 'seventieth', 'eightieth', 'ninetieth'];
+    return tensOrd[tens] || `${integerToWords(n)}th`;
+  }
+  return `${TENS[tens]}-${ordinalWord(ones)}`;
+}
+
 function normalizeNumbersAndCurrencies(text: string): string {
   let result = text;
+
+  // Clock times: 7:30 p.m., 12:05 am, 8:00, 7:30 P M
+  result = result.replace(/\b([01]?\d|2[0-3]):([0-5]\d)(?:\s*(a\.m\.|p\.m\.|am|pm|A M|P M))?(?=\s|[,.;:!?]|$)/gi, (_, hStr, mStr, apRaw) => {
+    const hour = parseInt(hStr, 10);
+    const min = parseInt(mStr, 10);
+    const suffixClean = (apRaw || '').replace(/[.\s]/g, '').toUpperCase();
+    const hourWord = integerToWords(hour);
+    const minWord = min === 0 ? (suffixClean ? '' : "o'clock") : min < 10 ? `oh-${ONES[min]}` : integerToWords(min);
+    const apWord = suffixClean === 'AM' ? 'A M' : suffixClean === 'PM' ? 'P M' : '';
+    return [hourWord, minWord, apWord].filter(Boolean).join(' ');
+  });
+
+  // Structural & Monarch Roman Numerals
+  result = result.replace(
+    /\b(Chapter|Part|Book|Volume|Act|Scene|Section|World War|King|Queen|Henry|Edward|George|Richard|Louis|Charles|James|William|Elizabeth|Pope|John|Paul)\s+(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)\b/gi,
+    (full, prefix, roman) => {
+      const value = ROMAN_VALUES[roman.toUpperCase()];
+      if (!value) return full;
+      if (MONARCH_NAMES.has(prefix.toLowerCase())) {
+        return `${prefix} the ${ordinalWord(value)}`;
+      }
+      return `${prefix} ${integerToWords(value)}`;
+    },
+  );
+
+  // Strip thousands-grouping commas inside numbers: $1,250 -> $1250
+  result = result.replace(/(?<=\d),(?=\d{3}\b)/g, '');
 
   // Currencies: $100 -> one hundred dollars, $100.50 -> one hundred dollars and fifty cents
   result = result.replace(/\$([0-9]+(?:\.[0-9]{1,2})?)/g, (_, val) => {
     const num = parseFloat(val);
     if (isNaN(num)) return val;
-    if (Number.isInteger(num)) {
+    if (Number.isInteger(num) && !val.includes('.')) {
       const words = integerToWords(num);
       return `${words} dollar${num === 1 ? '' : 's'}`;
     }
@@ -238,17 +292,27 @@ function normalizeNumbersAndCurrencies(text: string): string {
     return isNaN(num) ? val : `${integerToWords(num)} euro${num === 1 ? '' : 's'}`;
   });
 
-  // Percentages: 50% -> fifty percent
+  // Percentages: 50% -> fifty percent, 50.5% -> fifty point five percent
   result = result.replace(/([0-9]+(?:\.[0-9]+)?)\s*%/g, (_, val) => {
-    const num = parseFloat(val);
-    if (isNaN(num)) return val;
-    return `${Number.isInteger(num) ? integerToWords(num) : val} percent`;
+    if (val.includes('.')) {
+      const [whole, dec] = val.split('.');
+      const wholeWords = integerToWords(parseInt(whole, 10));
+      const decWords = dec.split('').map((d: string) => ONES[parseInt(d, 10)] || 'zero').join(' ');
+      return `${wholeWords} point ${decWords} percent`;
+    }
+    const num = parseInt(val, 10);
+    return isNaN(num) ? val : `${integerToWords(num)} percent`;
+  });
+
+  // Numeric ranges: 10-15 -> ten to fifteen
+  result = result.replace(/\b(\d{1,4})\s*-\s*(\d{1,4})\b/g, (_, a, b) => {
+    return `${integerToWords(parseInt(a, 10))} to ${integerToWords(parseInt(b, 10))}`;
   });
 
   // Ordinals: 1st, 2nd, 3rd, etc.
-  result = result.replace(/\b([0-9]+(?:st|nd|rd|th))\b/gi, (match, val) => {
-    const lower = val.toLowerCase();
-    return ORDINALS[lower] ?? match;
+  result = result.replace(/\b([0-9]{1,3})(?:st|nd|rd|th)\b/gi, (match, numStr) => {
+    const num = parseInt(numStr, 10);
+    return ORDINALS[match.toLowerCase()] ?? ordinalWord(num);
   });
 
   // Years: standalone 4-digit numbers from 1000 to 2099
@@ -284,7 +348,7 @@ function normalizeNumbersAndCurrencies(text: string): string {
  * - Normalizes em-dashes and ellipses into speech pauses
  * - Cleans multiple whitespace
  */
-export function normalizeNarrationText(text: string): string {
+function normalizeInternal(text: string, preserveProsody: boolean): string {
   if (!text || typeof text !== 'string') return '';
 
   // Fix unspaced titles like "mr.raj" -> "Mr. Raj"
@@ -306,12 +370,17 @@ export function normalizeNarrationText(text: string): string {
   normalized = normalized.replace(/\+/g, ' plus ');
   normalized = normalized.replace(/[=]/g, ' equals ');
 
-  // Pause translation: em-dashes, en-dashes, ellipses
-  normalized = normalized.replace(/[\u2014\u2013]|--+/g, ', ');
-  normalized = normalized.replace(/\.{3,}|\u2026/g, ', ');
+  // Pause handling: preserve '—' and '…' for Kokoro neural prosody when requested
+  if (preserveProsody) {
+    normalized = normalized.replace(/\s*(?:[\u2014\u2013]|--+)\s*/g, ' — ');
+    normalized = normalized.replace(/\.{3,}|\u2026/g, '…');
+  } else {
+    normalized = normalized.replace(/[\u2014\u2013]|--+/g, ', ');
+    normalized = normalized.replace(/\.{3,}|\u2026/g, ', ');
+  }
 
-  // Strip unwanted formatting chars (markdown asterisks, underscores, brackets)
-  normalized = normalized.replace(/[*_~`#[\]]/g, ' ');
+  // Strip unwanted formatting chars without breaking spacing inside *emphasized* words
+  normalized = normalized.replace(/[*_~`#[\]]/g, '');
 
   // Normalize numbers, currencies, decimals
   normalized = normalizeNumbersAndCurrencies(normalized);
@@ -322,9 +391,25 @@ export function normalizeNarrationText(text: string): string {
   return normalized.replace(/[ \t]+/g, ' ').trim();
 }
 
+export function normalizeNarrationText(text: string): string {
+  return normalizeInternal(text, false);
+}
+
+export function normalizeKokoroNarrationText(text: string): string {
+  return normalizeInternal(text, true);
+}
+
 export function fixLigatureSplits(rawText: string): string {
   if (!rawText) return '';
-  let text = fixUnspacedTitles(rawText);
+  const expandedLigatures = rawText
+    .replace(/\uFB00/g, 'ff')
+    .replace(/\uFB01/g, 'fi')
+    .replace(/\uFB02/g, 'fl')
+    .replace(/\uFB03/g, 'ffi')
+    .replace(/\uFB04/g, 'ffl')
+    .replace(/\uFB05/g, 'ft')
+    .replace(/\uFB06/g, 'st');
+  let text = fixUnspacedTitles(expandedLigatures);
 
   // Strip soft hyphens and invisible zero-width markers
   text = text.replace(/\u00AD/g, '')

@@ -109,7 +109,7 @@ export function PrivacyAboutScreen() {
   return (
     <Screen contentStyle={styles.content}>
       <Text style={[styles.eyebrow, { color: colors.brand }]}>
-        ZERO TELEMETRY · 100% PRIVATE
+        NO TRACKING · OFFLINE BY DEFAULT
       </Text>
       <Text style={[styles.pageTitle, { color: colors.ink }]}>
         Privacy & About
@@ -146,12 +146,10 @@ export function PrivacyAboutScreen() {
             <CheckCircle size={18} color="#2E7D32" style={styles.checkIcon} />
             <View style={styles.manifestoText}>
               <Text style={[styles.itemTitle, { color: colors.ink }]}>
-                100% Local Processing
+                Private library
               </Text>
               <Text style={[styles.itemBody, { color: colors.inkMuted }]}>
-                Your books, chapters, bookmarks, reading positions, and notes
-                never leave your device. All text parsing happens locally in
-                native memory.
+                Book preparation runs on your device. If you choose Drive, your backup file includes books, annotations and reading positions. Anyone with access to the file can read it.
               </Text>
             </View>
           </View>
@@ -176,9 +174,7 @@ export function PrivacyAboutScreen() {
                 Local On-Device Speech Synthesis
               </Text>
               <Text style={[styles.itemBody, { color: colors.inkMuted }]}>
-                Voice narration runs directly on your phone's processor using
-                ONNX Runtime and quantized Kokoro-82M neural weights. No
-                cloud audio servers or external APIs.
+                Kokoro runs locally. Enabling Azure Speech for an individual book sends its passages to Microsoft for narration, including audio prepared ahead of playback. You can switch back in Voice.
               </Text>
             </View>
           </View>
@@ -187,12 +183,10 @@ export function PrivacyAboutScreen() {
             <CheckCircle size={18} color="#2E7D32" style={styles.checkIcon} />
             <View style={styles.manifestoText}>
               <Text style={[styles.itemTitle, { color: colors.ink }]}>
-                Air-Gapped Operation
+                Offline listening
               </Text>
               <Text style={[styles.itemBody, { color: colors.inkMuted }]}>
-                The entire app functions completely offline in Airplane Mode.
-                Network connectivity is only optionally utilized if you download
-                a voice model package.
+                Download the voice pack once for offline listening. Online voices, model downloads and cloud uploads require a connection.
               </Text>
             </View>
           </View>

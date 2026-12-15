@@ -4,6 +4,11 @@ export type PlaybackState = 'idle' | 'playing' | 'paused' | 'buffering' | 'ended
 
 export type SleepTimerPreset = 'off' | '10m' | '20m' | '30m' | '45m' | '60m' | 'chapter';
 
+export interface ChapterTimelineInfo {
+  durationMs: number;
+  segmentDurationsMs: number[];
+}
+
 export interface PlayerState {
   state: PlaybackState;
   bookId: string | null;
@@ -23,7 +28,11 @@ export interface PlayerState {
   errorMessage?: string | null;
   engineMode?: string;
   voiceId?: string;
+  expression?: string;
+  multiVoice?: boolean;
   isModelLoaded?: boolean;
+  isShortIntro?: boolean;
+  shortIntroTargetChapterId?: string | null;
 }
 
 export const initialPlayerState: PlayerState = {
@@ -45,7 +54,11 @@ export const initialPlayerState: PlayerState = {
   errorMessage: null,
   engineMode: 'kokoro',
   voiceId: 'af_heart',
+  expression: 'natural',
+  multiVoice: true,
   isModelLoaded: false,
+  isShortIntro: false,
+  shortIntroTargetChapterId: null,
 };
 
 const NativePlayer = NativeModules.NarrationPlayer;
@@ -67,12 +80,31 @@ class NarrationPlayerService {
     }
   }
 
-  async setEngineConfig(voiceId: string): Promise<boolean> {
+  async setOriginalNarration(bookId: string, original: boolean): Promise<void> {
+    await NativePlayer?.setOriginalNarration(bookId, original);
+  }
+
+  async setEngineConfig(
+    voiceId?: string,
+    expression?: string,
+    multiVoice?: boolean,
+  ): Promise<boolean> {
+    this.fallbackState = {
+      ...this.fallbackState,
+      ...(voiceId ? { voiceId } : {}),
+      ...(expression ? { expression } : {}),
+      ...(typeof multiVoice === 'boolean' ? { multiVoice } : {}),
+    };
     if (!NativePlayer?.setEngineConfig) {
+      this.emitMockState();
       return true;
     }
     try {
-      return await NativePlayer.setEngineConfig(voiceId);
+      return await NativePlayer.setEngineConfig(
+        voiceId ?? null,
+        expression ?? null,
+        typeof multiVoice === 'boolean' ? multiVoice : null,
+      );
     } catch {
       return false;
     }
@@ -101,6 +133,7 @@ class NarrationPlayerService {
     speed?: number,
     pageSize?: number,
     engineMode?: string,
+    multiVoice?: boolean,
   ): Promise<boolean> {
     if (!NativePlayer) {
       this.fallbackState = {
@@ -120,11 +153,90 @@ class NarrationPlayerService {
       bookId,
       chapterId,
       sentenceIndex,
-      voiceId ?? 'warm',
+      voiceId ?? 'af_heart',
       expression ?? 'natural',
       speed ?? 1.0,
       pageSize ?? 20,
-      engineMode ?? null,
+      engineMode ?? 'kokoro',
+      multiVoice ?? true,
+    );
+  }
+
+  async playShortIntro(
+    bookId: string,
+    targetChapterId?: string | null,
+    targetSentenceIndex?: number,
+    voiceId?: string,
+    expression?: string,
+    speed?: number,
+    pageSize?: number,
+    multiVoice?: boolean,
+  ): Promise<boolean> {
+    if (!NativePlayer?.playShortIntro) {
+      this.fallbackState = {
+        ...this.fallbackState,
+        state: 'playing',
+        bookId,
+        chapterId: '__short_intro__',
+        chapterTitle: 'Short Intro',
+        sentenceIndex: 0,
+        speed: speed ?? this.fallbackState.speed,
+        engineMode: 'kokoro',
+        voiceId: voiceId ?? this.fallbackState.voiceId,
+        isShortIntro: true,
+        shortIntroTargetChapterId: targetChapterId ?? null,
+      };
+      this.emitMockState();
+      return true;
+    }
+    return NativePlayer.playShortIntro(
+      bookId,
+      targetChapterId ?? null,
+      Math.max(0, targetSentenceIndex ?? 0),
+      voiceId ?? 'af_heart',
+      expression ?? 'natural',
+      speed ?? 1.0,
+      pageSize ?? 20,
+      multiVoice ?? true,
+    );
+  }
+
+  async playAtTime(
+    bookId: string,
+    chapterId: string,
+    positionMs: number,
+    voiceId?: string,
+    expression?: string,
+    speed?: number,
+    pageSize?: number,
+    engineMode?: string,
+    multiVoice?: boolean,
+  ): Promise<boolean> {
+    const safePos = Math.max(0, Math.round(positionMs));
+    if (!NativePlayer?.playAtTime) {
+      this.fallbackState = {
+        ...this.fallbackState,
+        state: 'playing',
+        bookId,
+        chapterId,
+        positionMs: safePos,
+        speed: speed ?? this.fallbackState.speed,
+        engineMode: engineMode ?? this.fallbackState.engineMode,
+        voiceId: voiceId ?? this.fallbackState.voiceId,
+      };
+      this.emitMockState();
+      return true;
+    }
+    return NativePlayer.playAtTime(
+      bookId,
+      chapterId,
+      safePos,
+      voiceId ?? 'af_heart',
+      expression ?? 'natural',
+      speed ?? 1.0,
+      pageSize ?? 20,
+      engineMode ?? 'kokoro',
+      multiVoice ?? true,
     );
   }
 
@@ -168,14 +280,80 @@ class NarrationPlayerService {
     return NativePlayer.seekSentence(sentenceIndex);
   }
 
+  async nextSentence(): Promise<boolean> {
+    if (!NativePlayer) {
+      return this.seekSentence(this.fallbackState.sentenceIndex + 1);
+    }
+    if (typeof NativePlayer.nextSentence === 'function') {
+      return NativePlayer.nextSentence();
+    }
+    const state = await this.getPlayerState();
+    return this.seekSentence(state.sentenceIndex + 1);
+  }
+
+  async prevSentence(): Promise<boolean> {
+    if (!NativePlayer) {
+      return this.seekSentence(Math.max(0, this.fallbackState.sentenceIndex - 1));
+    }
+    if (typeof NativePlayer.prevSentence === 'function') {
+      return NativePlayer.prevSentence();
+    }
+    const state = await this.getPlayerState();
+    return this.seekSentence(Math.max(0, state.sentenceIndex - 1));
+  }
+
   async skipTime(deltaMs: number): Promise<boolean> {
     if (!NativePlayer) {
-      const nextPos = Math.max(0, this.fallbackState.positionMs + deltaMs);
+      const maxDur = this.fallbackState.durationMs;
+      const rawNext = Math.max(0, this.fallbackState.positionMs + deltaMs);
+      const nextPos = maxDur > 0 ? Math.min(maxDur, rawNext) : rawNext;
       this.fallbackState = { ...this.fallbackState, positionMs: nextPos };
       this.emitMockState();
       return true;
     }
     return NativePlayer.skipTime(deltaMs);
+  }
+
+  async seekTime(positionMs: number): Promise<boolean> {
+    const clampedPos = Math.max(0, Math.round(positionMs));
+    if (!NativePlayer?.seekTime) {
+      const maxDur = this.fallbackState.durationMs;
+      const nextPos = maxDur > 0 ? Math.min(maxDur, clampedPos) : clampedPos;
+      this.fallbackState = { ...this.fallbackState, positionMs: nextPos };
+      this.emitMockState();
+      return true;
+    }
+    return NativePlayer.seekTime(clampedPos);
+  }
+
+  async getChapterTimeline(
+    bookId: string,
+    chapterId: string,
+    voiceId?: string,
+    expression?: string,
+    multiVoice?: boolean,
+  ): Promise<ChapterTimelineInfo> {
+    if (!NativePlayer?.getChapterTimeline) {
+      return { durationMs: 0, segmentDurationsMs: [] };
+    }
+    try {
+      const raw = await NativePlayer.getChapterTimeline(
+        bookId,
+        chapterId,
+        voiceId ?? null,
+        expression ?? null,
+        typeof multiVoice === 'boolean' ? multiVoice : null,
+      );
+      const segmentDurationsMs = Array.isArray(raw?.segmentDurationsMs)
+        ? raw.segmentDurationsMs.map((n: unknown) => Math.max(0, Number(n) || 0))
+        : [];
+      return {
+        durationMs: Math.max(0, Number(raw?.durationMs) || 0),
+        segmentDurationsMs,
+      };
+    } catch {
+      return { durationMs: 0, segmentDurationsMs: [] };
+    }
   }
 
   async setSpeed(speed: number): Promise<boolean> {
@@ -291,8 +469,14 @@ class NarrationPlayerService {
       pagePreparationTotal: Number(raw.pagePreparationTotal) || 0,
       errorMessage: raw.errorMessage ? String(raw.errorMessage) : null,
       engineMode: raw.engineMode ? String(raw.engineMode) : 'kokoro',
-      voiceId: raw.voiceId ? String(raw.voiceId) : 'af_bella',
+      voiceId: raw.voiceId ? String(raw.voiceId) : 'af_heart',
+      expression: raw.expression ? String(raw.expression) : 'natural',
+      multiVoice: typeof raw.multiVoice === 'boolean' ? raw.multiVoice : true,
       isModelLoaded: Boolean(raw.isModelLoaded),
+      isShortIntro: Boolean(raw.isShortIntro),
+      shortIntroTargetChapterId: raw.shortIntroTargetChapterId
+        ? String(raw.shortIntroTargetChapterId)
+        : null,
     };
   }
 

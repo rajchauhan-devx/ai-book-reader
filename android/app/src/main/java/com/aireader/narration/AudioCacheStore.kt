@@ -12,7 +12,7 @@ data class ChapterAudioStatus(
   val isComplete: Boolean,
 )
 
-class AudioCacheStore(private val context: Context) {
+class AudioCacheStore(internal val context: Context) {
 
   private val audioRootDir: File
     get() = File(context.filesDir, "audio")

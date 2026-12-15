@@ -28,6 +28,26 @@ class TextNormalizerTest {
   }
 
   @Test
+  fun testNormalizeForKokoroPreservesEmDashAndEllipsisAndExpandsComplexProse() {
+    val input = "By 7:30 p.m. in Chapter IV—wait... he earned \$1,250 at 50.5% during the 1980s!"
+    val result = TextNormalizer.normalizeForKokoro(input)
+    assertTrue("Expected time expansion: $result", result.contains("seven thirty P M"))
+    assertTrue("Expected Roman numeral expansion: $result", result.contains("Chapter four"))
+    assertTrue("Expected em-dash preserved: $result", result.contains("—"))
+    assertTrue("Expected ellipsis preserved: $result", result.contains("…"))
+    assertTrue("Expected comma-number expansion: $result", result.contains("one thousand two hundred fifty dollars"))
+    assertTrue("Expected decimal percent expansion: $result", result.contains("fifty point five percent"))
+    assertTrue("Expected decade expansion: $result", result.contains("nineteen eighties"))
+  }
+
+  @Test
+  fun testExpandsMonarchRomanNumeralsAndNumericRanges() {
+    val input = "King Henry VIII read pages 10-12 on the 23rd of May."
+    val result = TextNormalizer.normalizeForKokoro(input)
+    assertEquals("King Henry the eighth read pages ten to twelve on the twenty-third of May.", result)
+  }
+
+  @Test
   fun testRestoresMissingDoubleLAndContractions() {
     val input = "He was going to cal Jason out. “We'l arrive in five minutes!”"
     val result = TextNormalizer.fixLigatureSplits(input)
@@ -76,5 +96,11 @@ class TextNormalizerTest {
     assertEquals(2, spans.size)
     assertTrue(spans[0].text.startsWith("Capt. Miller"))
     assertEquals("Then we rest.", spans[1].text.trim())
+  }
+
+  @Test
+  fun testExpandsUnicodeLigatures() {
+    val input = "The \uFB01rst \uFB02ight o\uFB00ered an o\uFB03ce wa\uFB04e."
+    assertEquals("The first flight offered an office waffle.", TextNormalizer.fixLigatureSplits(input))
   }
 }

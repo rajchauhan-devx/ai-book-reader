@@ -13,12 +13,13 @@ import {
   type PerformanceMode,
   type VoiceTestResult,
 } from '../services/narrationEngine';
+import {narrationPipelineService} from '../services/narrationPipeline';
 
 type NarrationContextValue = {
   status: NarrationEngineSnapshot;
   result: VoiceTestResult | null;
   error: string | null;
-  testNaturalVoice: (voiceId?: string, text?: string) => Promise<void>;
+  testNaturalVoice: (voiceId?: string, text?: string, expression?: string) => Promise<void>;
   testPhoneVoice: (text?: string) => Promise<void>;
   stop: () => Promise<void>;
   setPerformanceMode: (mode: PerformanceMode) => Promise<void>;
@@ -59,12 +60,12 @@ export function NarrationEngineProvider({children}: {children: React.ReactNode})
   }, [refresh]);
 
   const test = useCallback(
-    async (preferNatural: boolean, text?: string, voiceId?: string) => {
+    async (preferNatural: boolean, text?: string, voiceId?: string, expression?: string) => {
       setError(null);
       setResult(null);
       try {
         setResult(
-          await narrationEngineService.test(preferNatural, text, voiceId),
+          await narrationEngineService.test(preferNatural, text, voiceId, expression),
         );
       } catch (testError) {
         const message =
@@ -89,29 +90,47 @@ export function NarrationEngineProvider({children}: {children: React.ReactNode})
     }));
   }, []);
 
-  const setPerformanceMode = useCallback(async (mode: PerformanceMode) => {
-    await narrationEngineService.setMode(mode);
-    setStatus(current => ({...current, performanceMode: mode}));
-  }, []);
+  const setPerformanceMode = useCallback(
+    async (mode: PerformanceMode) => {
+      const persisted = await narrationEngineService.setMode(mode);
+      setStatus(current => ({...current, performanceMode: persisted}));
+      await refresh().catch(() => undefined);
+    },
+    [refresh],
+  );
+
+  const testNaturalVoice = useCallback(
+    async (voiceId?: string, text?: string, expression?: string) => {
+      let resolvedVoice = typeof voiceId === 'string' && voiceId.trim().length > 0 ? voiceId : undefined;
+      let resolvedExpr = typeof expression === 'string' && expression.trim().length > 0 ? expression : undefined;
+      if (!resolvedVoice || !resolvedExpr) {
+        const prefs = await narrationPipelineService.getPreferences().catch(() => null);
+        if (!resolvedVoice) resolvedVoice = prefs?.voiceId;
+        if (!resolvedExpr) resolvedExpr = prefs?.expression;
+      }
+      await test(
+        true,
+        typeof text === 'string' ? text : undefined,
+        resolvedVoice,
+        resolvedExpr,
+      );
+    },
+    [test],
+  );
 
   const value = useMemo<NarrationContextValue>(
     () => ({
       status,
       result,
       error,
-      testNaturalVoice: (voiceId?: string, text?: string) =>
-        test(
-          true,
-          typeof text === 'string' ? text : undefined,
-          typeof voiceId === 'string' ? voiceId : undefined,
-        ),
+      testNaturalVoice,
       testPhoneVoice: (text?: string) =>
         test(true, typeof text === 'string' ? text : undefined),
       stop,
       setPerformanceMode,
       refresh,
     }),
-    [error, refresh, result, setPerformanceMode, status, stop, test],
+    [error, refresh, result, setPerformanceMode, status, stop, test, testNaturalVoice],
   );
 
   return (

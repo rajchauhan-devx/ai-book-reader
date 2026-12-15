@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useCallback, useEffect, useState} from 'react';
 import {
   PermissionsAndroid,
   Platform,
@@ -33,12 +33,27 @@ import {useModelDownload} from '../state/ModelDownloadProvider';
 import {formatDownloadBytes} from '../services/modelDownload';
 import {useNarrationEngine} from '../state/NarrationEngineProvider';
 import {VoicePickerModal} from '../components/VoicePickerModal';
+import {
+  DEFAULT_EXPRESSIONS,
+  DEFAULT_VOICES,
+  defaultNarrationPreferences,
+  narrationPipelineService,
+  type ExpressionPreset,
+  type NarrationPreferences,
+  type VoiceProfile,
+} from '../services/narrationPipeline';
 
 export function ModelSetupScreen() {
   const {colors} = useAppTheme();
   const navigation = useNavigation();
   const [wifiOnly, setWifiOnly] = useState(true);
   const [showVoicePicker, setShowVoicePicker] = useState(false);
+  const [voices, setVoices] = useState<VoiceProfile[]>(DEFAULT_VOICES);
+  const [expressions, setExpressions] =
+    useState<ExpressionPreset[]>(DEFAULT_EXPRESSIONS);
+  const [narratorPrefs, setNarratorPrefs] = useState<NarrationPreferences>(
+    defaultNarrationPreferences,
+  );
   const {status, startDownload, pauseDownload} = useModelDownload();
   const {
     status: voiceStatus,
@@ -47,6 +62,35 @@ export function ModelSetupScreen() {
     testNaturalVoice,
     stop,
   } = useNarrationEngine();
+
+  const loadVoicePrefs = useCallback(async () => {
+    try {
+      const [prefs, catalog] = await Promise.all([
+        narrationPipelineService.getPreferences(),
+        narrationPipelineService.getCuratedVoices(),
+      ]);
+      setNarratorPrefs(prefs);
+      setVoices(catalog.voices);
+      setExpressions(catalog.expressions);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    loadVoicePrefs();
+    const unsubscribe = navigation.addListener?.('focus', () => {
+      loadVoicePrefs();
+    });
+    return unsubscribe;
+  }, [navigation, loadVoicePrefs]);
+
+  const activeVoiceName =
+    voices.find(v => v.id === narratorPrefs.voiceId)?.name.split(' ')[0] ??
+    'Heart';
+  const activeExprName =
+    expressions.find(e => e.id === narratorPrefs.expression)?.name ??
+    'Natural';
   const progressPercent = Math.round(status.progress * 100);
   const isChecking = status.state === 'checking';
   const isDownloading = status.state === 'downloading';
@@ -225,7 +269,7 @@ export function ModelSetupScreen() {
             <View style={styles.flex}>
               <Text style={[styles.statusTitle, {color: colors.ink}]}>Test your narrator</Text>
               <Text style={[styles.statusBody, {color: colors.inkMuted}]}>
-                {voiceError ?? voiceStatus.message}
+                {voiceError ?? `${activeVoiceName} (${activeExprName}) · ${voiceStatus.message}`}
               </Text>
             </View>
           </View>
@@ -278,7 +322,7 @@ export function ModelSetupScreen() {
       ) : isReady ? (
         <View style={styles.actions}>
           <AppButton
-            label="Configure Kokoro Offline Voices"
+            label={`Configure Voice (${activeVoiceName} · ${activeExprName})`}
             icon={Sparkles}
             variant="secondary"
             fullWidth
@@ -295,7 +339,16 @@ export function ModelSetupScreen() {
             }
             icon={voiceBusy ? Square : Play}
             fullWidth
-            onPress={voiceBusy ? stop : () => testNaturalVoice()}
+            onPress={
+              voiceBusy
+                ? stop
+                : () =>
+                    testNaturalVoice(
+                      narratorPrefs.voiceId,
+                      undefined,
+                      narratorPrefs.expression,
+                    )
+            }
           />
           <AppButton
             label="Done"
@@ -323,7 +376,11 @@ export function ModelSetupScreen() {
 
       <VoicePickerModal
         visible={showVoicePicker}
-        onClose={() => setShowVoicePicker(false)}
+        onVoiceChanged={prefs => setNarratorPrefs(prefs)}
+        onClose={() => {
+          setShowVoicePicker(false);
+          loadVoicePrefs();
+        }}
       />
     </Screen>
   );

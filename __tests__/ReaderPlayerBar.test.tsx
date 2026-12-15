@@ -66,12 +66,13 @@ describe('ReaderPlayerBar', () => {
     mockCurrentTestState = { ...mockDefaultPlayerState };
   });
 
-  it('renders sentence progress, controls, and speed badge', () => {
+  it('renders sentence progress, controls, voice label, and speed badge', () => {
     mockCurrentTestState = {
       ...mockDefaultPlayerState,
       state: 'idle',
       speed: 1.25,
-    };
+      voiceId: 'bm_george',
+    } as any;
 
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -91,6 +92,7 @@ describe('ReaderPlayerBar', () => {
     const json = JSON.stringify(renderer.toJSON());
     expect(json).toContain('Sentence 3 of 20');
     expect(json).toContain('1.25');
+    expect(json).toContain('George');
   });
 
   it('triggers play when play button is pressed', async () => {
@@ -161,6 +163,19 @@ describe('ReaderPlayerBar', () => {
       prevBtn.props.onPress();
     });
     expect(mockPrevSentence).toHaveBeenCalled();
+
+    const skipBackBtn = renderer.root.findByProps({
+      accessibilityLabel: 'Skip backward 10 seconds',
+    });
+    const skipFwdBtn = renderer.root.findByProps({
+      accessibilityLabel: 'Skip forward 10 seconds',
+    });
+    act(() => {
+      skipBackBtn.props.onPress();
+      skipFwdBtn.props.onPress();
+    });
+    expect(mockSkipTime).toHaveBeenCalledWith(-10000);
+    expect(mockSkipTime).toHaveBeenCalledWith(10000);
   });
 
   it('opens speed sheet and allows selecting a new speed', async () => {
@@ -191,6 +206,54 @@ describe('ReaderPlayerBar', () => {
       await speed15Btn.props.onPress();
     });
 
-    expect(mockSetSpeed).toHaveBeenCalledWith(1.5);
+    expect(mockSetSpeed).toHaveBeenCalledWith(1.5, 'book-1');
+  });
+
+  it('uses onStepSentence and hides errors from another chapter when not playing current chapter', () => {
+    mockCurrentTestState = {
+      ...mockDefaultPlayerState,
+      state: 'error',
+      bookId: 'other-book',
+      chapterId: 'other-chap',
+      sentenceIndex: 9,
+      errorMessage: 'Other book error',
+    } as any;
+
+    const mockStepSentence = jest.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(
+        <ReaderPlayerBar
+          bookId="book-1"
+          chapterId="chap-1"
+          activeSentenceIndex={4}
+          totalSentences={20}
+          onOpenVoicePicker={jest.fn()}
+          onStepSentence={mockStepSentence}
+        />,
+      );
+    });
+
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).not.toContain('Other book error');
+    expect(json).toContain('Sentence 5 of 20');
+
+    const nextBtn = renderer.root.findByProps({
+      accessibilityLabel: 'Next sentence',
+    });
+    act(() => {
+      nextBtn.props.onPress();
+    });
+    expect(mockStepSentence).toHaveBeenCalledWith(1);
+    expect(mockNextSentence).not.toHaveBeenCalled();
+
+    const skipFwdBtn = renderer.root.findByProps({
+      accessibilityLabel: 'Skip forward 10 seconds',
+    });
+    act(() => {
+      skipFwdBtn.props.onPress();
+    });
+    expect(mockStepSentence).toHaveBeenCalledWith(3);
+    expect(mockSkipTime).not.toHaveBeenCalled();
   });
 });

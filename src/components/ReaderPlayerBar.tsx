@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -9,38 +8,35 @@ import {
 } from 'react-native';
 import {
   AlertCircle,
-  Check,
   ChevronLeft,
   ChevronRight,
   Gauge,
   Moon,
   Pause,
   Play,
-  RotateCcw,
-  RotateCw,
   SkipBack,
   SkipForward,
   Volume2,
-  X,
 } from 'lucide-react-native';
+import {
+  formatSleepTimerLabel,
+  formatSpeedLabel,
+  SkipSecondsIcon,
+  SleepTimerModal,
+  SpeedSelectorModal,
+} from './PlayerOptionModals';
 import { useNarrationPlayer } from '../state/NarrationPlayerProvider';
-import type { SleepTimerPreset } from '../services/narrationPlayer';
+import {
+  DEFAULT_VOICES,
+  narrationPipelineService,
+  type VoiceProfile,
+} from '../services/narrationPipeline';
 import { useAppTheme } from '../theme/ThemeProvider';
 import { radius, spacing } from '../theme/tokens';
 
-const SPEED_OPTIONS: number[] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-
-const SLEEP_OPTIONS: { key: SleepTimerPreset; label: string }[] = [
-  { key: 'off', label: 'Off' },
-  { key: '10m', label: '10 minutes' },
-  { key: '20m', label: '20 minutes' },
-  { key: '30m', label: '30 minutes' },
-  { key: '45m', label: '45 minutes' },
-  { key: '60m', label: '60 minutes' },
-  { key: 'chapter', label: 'End of Chapter' },
-];
-
 interface ReaderPlayerBarProps {
+  displayVoice?: string;
+  displaySpeed?: number;
   bookId: string;
   chapterId: string;
   chapterTitle?: string;
@@ -51,11 +47,16 @@ interface ReaderPlayerBarProps {
   onOpenVoicePicker: () => void;
   onPrevChapter?: () => void;
   onNextChapter?: () => void;
+  onStepSentence?: (delta: number) => void;
+  onStepSeconds?: (deltaSec: number) => void | Promise<void>;
+  onSyncToNarration?: () => void;
   hasPrevChapter?: boolean;
   hasNextChapter?: boolean;
 }
 
 export function ReaderPlayerBar({
+  displayVoice,
+  displaySpeed,
   bookId,
   chapterId,
   chapterTitle: _chapterTitle,
@@ -66,6 +67,9 @@ export function ReaderPlayerBar({
   onOpenVoicePicker,
   onPrevChapter,
   onNextChapter,
+  onStepSentence,
+  onStepSeconds,
+  onSyncToNarration,
   hasPrevChapter = false,
   hasNextChapter = false,
 }: ReaderPlayerBarProps) {
@@ -86,9 +90,34 @@ export function ReaderPlayerBar({
 
   const [showSpeedModal, setShowSpeedModal] = useState(false);
   const [showSleepModal, setShowSleepModal] = useState(false);
+  const [voices, setVoices] = useState<VoiceProfile[]>(DEFAULT_VOICES);
+
+  useEffect(() => {
+    let mounted = true;
+    narrationPipelineService
+      .getCuratedVoices()
+      .then(catalog => {
+        if (mounted && catalog.voices.length > 0) {
+          setVoices(catalog.voices);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      mounted = false;
+    };
+  }, [playerState.voiceId]);
+
+  const activeVoiceLabel = displayVoice || (
+    voices
+      .find(v => v.id === (playerState.voiceId || 'af_heart'))
+      ?.name.split(' ')[0] ?? 'Voice');
 
   const isCurrentBookPlaying =
     playerState.bookId === bookId && playerState.chapterId === chapterId;
+
+  const isCurrentBuffering = isCurrentBookPlaying && isBuffering;
+  const isCurrentError = isCurrentBookPlaying && playerState.state === 'error';
+  const currentErrorMessage = isCurrentBookPlaying ? playerState.errorMessage : null;
 
   const displaySentenceIndex = isCurrentBookPlaying
     ? playerState.sentenceIndex
@@ -99,13 +128,15 @@ export function ReaderPlayerBar({
     : totalSentences;
 
   const handlePlayPause = async () => {
-    if (isCurrentBookPlaying) {
+    if (isCurrentBookPlaying && playerState.state !== 'idle' && playerState.state !== 'ended') {
       if (isPlaying) {
         await pause();
       } else {
+        onSyncToNarration?.();
         await resume();
       }
     } else {
+      onSyncToNarration?.();
       // Start playing this chapter and sentence
       if (pageSize !== undefined) {
         await play(
@@ -123,23 +154,61 @@ export function ReaderPlayerBar({
     }
   };
 
-  const formatTimerLabel = () => {
-    if (!playerState.isSleepTimerActive) return null;
-    if (playerState.sleepTimerEndOfChapter) return 'End';
-    const mins = Math.ceil(playerState.sleepTimerSecondsRemaining / 60);
-    return `${mins}m`;
+  const handlePrevSentence = async () => {
+    if (isCurrentBookPlaying) {
+      onSyncToNarration?.();
+      await prevSentence();
+    } else if (onStepSentence) {
+      onStepSentence(-1);
+    } else {
+      await prevSentence();
+    }
   };
+
+  const handleNextSentence = async () => {
+    if (isCurrentBookPlaying) {
+      onSyncToNarration?.();
+      await nextSentence();
+    } else if (onStepSentence) {
+      onStepSentence(1);
+    } else {
+      await nextSentence();
+    }
+  };
+
+  const handleSkipBack = async () => {
+    if (isCurrentBookPlaying) {
+      onSyncToNarration?.();
+      await skipTime(-10000);
+    } else if (onStepSeconds) {
+      await onStepSeconds(-10);
+    } else if (onStepSentence) {
+      onStepSentence(-3);
+    } else {
+      await skipTime(-10000);
+    }
+  };
+
+  const handleSkipForward = async () => {
+    if (isCurrentBookPlaying) {
+      onSyncToNarration?.();
+      await skipTime(10000);
+    } else if (onStepSeconds) {
+      await onStepSeconds(10);
+    } else if (onStepSentence) {
+      onStepSentence(3);
+    } else {
+      await skipTime(10000);
+    }
+  };
+
+  const timerLabel = formatSleepTimerLabel(playerState);
 
   const barThemedStyle = React.useMemo(
     () => ({
       borderTopColor: colors.border,
     }),
     [colors.border],
-  );
-
-  const selectedRowStyle = React.useMemo(
-    () => ({ backgroundColor: colors.listenSoft }),
-    [colors.listenSoft],
   );
 
   return (
@@ -153,10 +222,10 @@ export function ReaderPlayerBar({
       {/* Top Status / Progress row */}
       <View style={styles.topStatusRow}>
         <View style={styles.sentenceInfo}>
-          <Text style={[styles.sentenceBadge, playerState.state === 'error' ? styles.errorText : { color: colors.ink }]}>
-            {playerState.state === 'error'
+          <Text style={[styles.sentenceBadge, isCurrentError ? styles.errorText : { color: colors.ink }]}>
+            {isCurrentError
               ? 'Narration Error'
-              : isBuffering
+              : isCurrentBuffering
               ? (playerState.pagePreparationTotal && playerState.pagePreparationTotal > 0
                   ? `Preparing page (${playerState.pagePreparationReady || 0}/${playerState.pagePreparationTotal})…`
                   : 'Preparing narration…')
@@ -168,13 +237,13 @@ export function ReaderPlayerBar({
           {/* Speed Selector Button */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Playback speed ${playerState?.speed ?? 1.0}x. Tap to change.`}
+            accessibilityLabel={`Playback speed ${displaySpeed ?? playerState?.speed ?? 1.0}x. Tap to change.`}
             onPress={() => setShowSpeedModal(true)}
             style={[styles.miniPill, { backgroundColor: colors.surfaceMuted }]}
           >
             <Gauge size={13} color={colors.ink} />
             <Text style={[styles.miniPillText, { color: colors.ink }]}>
-              {(playerState?.speed ?? 1.0).toFixed(2).replace(/\.?0+$/, '')}×
+              {formatSpeedLabel(displaySpeed ?? playerState?.speed ?? 1.0)}
             </Text>
           </Pressable>
 
@@ -198,7 +267,7 @@ export function ReaderPlayerBar({
                 playerState.isSleepTimerActive ? colors.listen : colors.ink
               }
             />
-            {formatTimerLabel() && (
+            {timerLabel && (
               <Text
                 style={[
                   styles.miniPillText,
@@ -206,7 +275,7 @@ export function ReaderPlayerBar({
                   { color: colors.listen },
                 ]}
               >
-                {formatTimerLabel()}
+                {timerLabel}
               </Text>
             )}
           </Pressable>
@@ -214,13 +283,13 @@ export function ReaderPlayerBar({
           {/* Voice Picker Button */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Voice settings and engine mode"
+            accessibilityLabel={`Voice settings: ${activeVoiceLabel}`}
             onPress={onOpenVoicePicker}
             style={[styles.miniPill, { backgroundColor: colors.surfaceMuted }]}
           >
             <Volume2 size={13} color={colors.ink} />
             <Text style={[styles.miniPillText, { color: colors.ink }]}>
-              Kokoro
+              {activeVoiceLabel}
             </Text>
             <View
               style={[
@@ -233,16 +302,16 @@ export function ReaderPlayerBar({
       </View>
 
       {/* Error notification banner if any engine/API issue occurred */}
-      {playerState.errorMessage ? (
+      {currentErrorMessage ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Narration Error: ${playerState.errorMessage}. Tap to configure settings.`}
+          accessibilityLabel={`Narration Error: ${currentErrorMessage}. Tap to configure settings.`}
           onPress={onOpenVoicePicker}
           style={styles.errorBanner}
         >
           <AlertCircle size={14} color="#DC2626" />
           <Text style={styles.errorBannerText} numberOfLines={2}>
-            {playerState.errorMessage}
+            {currentErrorMessage}
           </Text>
           <Text style={styles.errorActionText}>Fix Settings →</Text>
         </Pressable>
@@ -264,14 +333,14 @@ export function ReaderPlayerBar({
           <SkipBack size={18} color={colors.ink} />
         </Pressable>
 
-        {/* Skip Back 15s */}
+        {/* Skip Back 10s */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Skip backward 15 seconds"
-          onPress={() => skipTime(-15000)}
+          accessibilityLabel="Skip backward 10 seconds"
+          onPress={handleSkipBack}
           style={styles.navBtn}
         >
-          <RotateCcw size={20} color={colors.ink} />
+          <SkipSecondsIcon direction="back" seconds={10} size={22} color={colors.ink} />
         </Pressable>
 
         {/* Previous Sentence */}
@@ -279,7 +348,7 @@ export function ReaderPlayerBar({
           accessibilityRole="button"
           accessibilityLabel="Previous sentence"
           disabled={displaySentenceIndex <= 0}
-          onPress={prevSentence}
+          onPress={handlePrevSentence}
           style={[
             styles.navBtn,
             displaySentenceIndex <= 0 && styles.disabledBtn,
@@ -297,15 +366,15 @@ export function ReaderPlayerBar({
           onPress={handlePlayPause}
           style={[
             styles.mainPlayBtn,
-            { backgroundColor: colors.listen },
+            { backgroundColor: colors.action },
           ]}
         >
-          {isBuffering && isCurrentBookPlaying ? (
-            <ActivityIndicator size="small" color="#FFFFFF" />
+          {isCurrentBuffering ? (
+            <ActivityIndicator size="small" color={colors.onAction} />
           ) : isPlaying && isCurrentBookPlaying ? (
-            <Pause size={24} color="#FFFFFF" />
+            <Pause size={24} color={colors.onAction} />
           ) : (
-            <Play size={24} color="#FFFFFF" fill="#FFFFFF" />
+            <Play size={24} color={colors.onAction} fill={colors.onAction} />
           )}
         </Pressable>
 
@@ -314,7 +383,7 @@ export function ReaderPlayerBar({
           accessibilityRole="button"
           accessibilityLabel="Next sentence"
           disabled={displaySentenceIndex >= displayTotalSentences - 1}
-          onPress={nextSentence}
+          onPress={handleNextSentence}
           style={[
             styles.navBtn,
             displaySentenceIndex >= displayTotalSentences - 1 && styles.disabledBtn,
@@ -323,14 +392,14 @@ export function ReaderPlayerBar({
           <ChevronRight size={24} color={colors.ink} />
         </Pressable>
 
-        {/* Skip Forward 30s */}
+        {/* Skip Forward 10s */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Skip forward 30 seconds"
-          onPress={() => skipTime(30000)}
+          accessibilityLabel="Skip forward 10 seconds"
+          onPress={handleSkipForward}
           style={styles.navBtn}
         >
-          <RotateCw size={20} color={colors.ink} />
+          <SkipSecondsIcon direction="forward" seconds={10} size={22} color={colors.ink} />
         </Pressable>
 
         {/* Next Chapter */}
@@ -348,143 +417,19 @@ export function ReaderPlayerBar({
         </Pressable>
       </View>
 
-      {/* Speed Selector Modal Sheet */}
-      <Modal visible={showSpeedModal} transparent animationType="fade">
-        <Pressable
-          style={styles.modalBackdrop}
-          onPress={() => setShowSpeedModal(false)}
-        >
-          <View
-            style={[
-              styles.sheetContainer,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <View style={styles.sheetHeader}>
-              <Text style={[styles.sheetTitle, { color: colors.ink }]}>
-                Playback Speed
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close speed selection"
-                onPress={() => setShowSpeedModal(false)}
-                style={styles.sheetCloseBtn}
-              >
-                <X size={18} color={colors.inkMuted} />
-              </Pressable>
-            </View>
+      <SpeedSelectorModal
+        visible={showSpeedModal}
+        currentSpeed={displaySpeed ?? playerState.speed}
+        onSelectSpeed={value => setSpeed(value, bookId)}
+        onClose={() => setShowSpeedModal(false)}
+      />
 
-            <View style={styles.optionsGrid}>
-              {SPEED_OPTIONS.map(spd => {
-                const isSelected = Math.abs(playerState.speed - spd) < 0.05;
-                return (
-                  <Pressable
-                    key={spd}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${spd}x speed`}
-                    onPress={async () => {
-                      await setSpeed(spd);
-                      setShowSpeedModal(false);
-                    }}
-                    style={[
-                      styles.speedOptionBtn,
-                      {
-                        backgroundColor: isSelected
-                          ? colors.listenSoft
-                          : colors.surfaceMuted,
-                        borderColor: isSelected ? colors.listen : colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.speedOptionText,
-                        isSelected ? styles.boldText : styles.mediumText,
-                        {
-                          color: isSelected ? colors.listen : colors.ink,
-                        },
-                      ]}
-                    >
-                      {spd.toFixed(2).replace(/\.?0+$/, '')}×
-                    </Text>
-                    {isSelected && <Check size={16} color={colors.listen} />}
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        </Pressable>
-      </Modal>
-
-      {/* Sleep Timer Modal Sheet */}
-      <Modal visible={showSleepModal} transparent animationType="fade">
-        <Pressable
-          style={styles.modalBackdrop}
-          onPress={() => setShowSleepModal(false)}
-        >
-          <View
-            style={[
-              styles.sheetContainer,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <View style={styles.sheetHeader}>
-              <Text style={[styles.sheetTitle, { color: colors.ink }]}>
-                Sleep Timer
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close sleep timer selection"
-                onPress={() => setShowSleepModal(false)}
-                style={styles.sheetCloseBtn}
-              >
-                <X size={18} color={colors.inkMuted} />
-              </Pressable>
-            </View>
-
-            <View style={styles.sleepOptionsList}>
-              {SLEEP_OPTIONS.map(opt => {
-                const isSelected =
-                  opt.key === 'chapter'
-                    ? playerState.sleepTimerEndOfChapter
-                    : opt.key === 'off'
-                    ? !playerState.isSleepTimerActive
-                    : playerState.isSleepTimerActive &&
-                      !playerState.sleepTimerEndOfChapter;
-
-                return (
-                  <Pressable
-                    key={opt.key}
-                    accessibilityRole="button"
-                    accessibilityLabel={opt.label}
-                    onPress={async () => {
-                      await setSleepTimer(opt.key);
-                      setShowSleepModal(false);
-                    }}
-                    style={[
-                      styles.sleepOptionRow,
-                      isSelected && selectedRowStyle,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.sleepOptionLabel,
-                        isSelected ? styles.boldText : styles.regularText,
-                        {
-                          color: isSelected ? colors.listen : colors.ink,
-                        },
-                      ]}
-                    >
-                      {opt.label}
-                    </Text>
-                    {isSelected && <Check size={18} color={colors.listen} />}
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        </Pressable>
-      </Modal>
+      <SleepTimerModal
+        visible={showSleepModal}
+        playerState={playerState}
+        onSelectPreset={setSleepTimer}
+        onClose={() => setShowSleepModal(false)}
+      />
     </View>
   );
 }
@@ -493,8 +438,8 @@ const styles = StyleSheet.create({
   barContainer: {
     borderTopWidth: 1,
     paddingHorizontal: spacing.md,
-    paddingTop: spacing.xs,
-    paddingBottom: spacing.sm,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.lg,
   },
   topStatusRow: {
     flexDirection: 'row',
@@ -557,65 +502,8 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.35,
     shadowRadius: 8,
   },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'flex-end',
-  },
-  sheetContainer: {
-    borderTopLeftRadius: radius.lg,
-    borderTopRightRadius: radius.lg,
-    borderWidth: 1,
-    padding: spacing.md,
-    paddingBottom: spacing.xl,
-  },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: spacing.md,
-  },
-  sheetTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  sheetCloseBtn: {
-    padding: 4,
-  },
-  optionsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  speedOptionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    width: '30%',
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.md,
-    borderWidth: 1,
-  },
-  speedOptionText: {
-    fontSize: 14,
-  },
-  sleepOptionsList: {
-    gap: 4,
-  },
-  sleepOptionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.md,
-  },
-  sleepOptionLabel: {
-    fontSize: 15,
-  },
   barDark: {
-    backgroundColor: '#15181E',
+    backgroundColor: '#171829',
   },
   barLight: {
     backgroundColor: '#FFFFFF',
@@ -625,12 +513,6 @@ const styles = StyleSheet.create({
   },
   boldText: {
     fontWeight: '700',
-  },
-  mediumText: {
-    fontWeight: '500',
-  },
-  regularText: {
-    fontWeight: '400',
   },
   errorBanner: {
     flexDirection: 'row',

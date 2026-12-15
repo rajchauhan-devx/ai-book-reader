@@ -10,19 +10,18 @@ import {
   Headphones,
   Pause,
   Play,
-  RotateCcw,
-  RotateCw,
   X,
 } from 'lucide-react-native';
+import { SkipSecondsIcon } from './PlayerOptionModals';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { useNarrationPlayer } from '../state/NarrationPlayerProvider';
 import { useAppTheme } from '../theme/ThemeProvider';
-import { radius, spacing } from '../theme/tokens';
+import { spacing } from '../theme/tokens';
 import type { RootStackParamList } from '../types/navigation';
 
 export function MiniPlayer() {
-  const { colors, isDark } = useAppTheme();
+  const { colors } = useAppTheme();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const {
     playerState,
@@ -34,15 +33,6 @@ export function MiniPlayer() {
     skipTime,
   } = useNarrationPlayer();
 
-  const containerThemedStyle = React.useMemo(
-    () => ({
-      backgroundColor: isDark ? '#1A1E26' : '#FFFFFF',
-      borderColor: colors.border,
-      shadowColor: isDark ? '#000000' : '#D97706',
-    }),
-    [isDark, colors.border],
-  );
-
   if (playerState.state === 'idle' || !playerState.bookId) {
     return null;
   }
@@ -53,6 +43,7 @@ export function MiniPlayer() {
       bookId: playerState.bookId,
       initialChapterId: playerState.chapterId ?? undefined,
       initialSentenceIndex: playerState.sentenceIndex,
+      mode: 'audiobook',
     });
   };
 
@@ -63,7 +54,7 @@ export function MiniPlayer() {
     : `Sentence ${playerState.sentenceIndex + 1} of ${playerState.totalSentences || 1}`;
 
   return (
-    <View style={[styles.container, containerThemedStyle]}>
+    <View style={[styles.container, { backgroundColor: colors.surfaceElevated }]}>
       {/* Tap area to expand / open reader */}
       <Pressable
         accessibilityRole="button"
@@ -109,12 +100,12 @@ export function MiniPlayer() {
       <View style={styles.controlsRow}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Rewind 15 seconds"
-          onPress={() => skipTime(-15000)}
+          accessibilityLabel="Rewind 10 seconds"
+          onPress={() => skipTime(-10000)}
           style={styles.controlBtn}
           hitSlop={8}
         >
-          <RotateCcw size={18} color={colors.ink} />
+          <SkipSecondsIcon direction="back" seconds={10} size={19} color={colors.ink} />
         </Pressable>
 
         <Pressable
@@ -123,25 +114,25 @@ export function MiniPlayer() {
           onPress={() => (isPlaying ? pause() : resume())}
           style={[
             styles.playPauseBtn,
-            { backgroundColor: colors.listen },
+            { backgroundColor: colors.action },
           ]}
           hitSlop={8}
         >
           {isPlaying ? (
-            <Pause size={18} color="#FFFFFF" />
+            <Pause size={18} color={colors.onAction} />
           ) : (
-            <Play size={18} color="#FFFFFF" fill="#FFFFFF" />
+            <Play size={18} color={colors.onAction} fill={colors.onAction} />
           )}
         </Pressable>
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Fast forward 30 seconds"
-          onPress={() => skipTime(30000)}
+          accessibilityLabel="Fast forward 10 seconds"
+          onPress={() => skipTime(10000)}
           style={styles.controlBtn}
           hitSlop={8}
         >
-          <RotateCw size={18} color={colors.ink} />
+          <SkipSecondsIcon direction="forward" seconds={10} size={19} color={colors.ink} />
         </Pressable>
 
         <Pressable
@@ -164,14 +155,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: spacing.md,
     paddingVertical: 8,
-    borderRadius: radius.md,
-    marginHorizontal: spacing.sm,
-    marginBottom: 6,
-    borderWidth: 1,
-    elevation: 8,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
+    borderRadius: 22,
+    marginBottom: 7,
   },
   infoArea: {
     flex: 1,

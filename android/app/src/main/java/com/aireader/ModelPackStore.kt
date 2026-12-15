@@ -15,15 +15,17 @@ internal class ModelPackStore(val context: Context) {
   fun isInstalled(): Boolean {
     promoteFoundModels()
     val activeModel = File(active, "kokoro-v1.0.onnx")
-    return activeModel.isFile && activeModel.length() >= 500_000L
+    val voices = File(active, "voices-v1.0.bin")
+    return activeModel.isFile && activeModel.length() >= ModelPackCatalog.artifacts[0].minBytes &&
+      ((voices.isFile && voices.length() >= ModelPackCatalog.artifacts[1].minBytes) ||
+        File(active, "voices.json").length() >= 1024L)
   }
 
   fun promoteFoundModels() {
     active.mkdirs()
     val activeModel = File(active, "kokoro-v1.0.onnx")
-    if (!activeModel.isFile || activeModel.length() < 500_000L) {
+    if (!activeModel.isFile || activeModel.length() < ModelPackCatalog.artifacts[0].minBytes) {
       val candidates = listOf(
-        File(staging, "kokoro-v1.0.onnx"),
         File(root, "kokoro-v1.0.onnx"),
         File(context.filesDir, "kokoro-v1.0.onnx"),
         File(context.filesDir, "model-packs/kokoro-v1.0.onnx"),
@@ -32,7 +34,7 @@ internal class ModelPackStore(val context: Context) {
       ).filterNotNull()
 
       for (cand in candidates) {
-        if (cand.isFile && cand.length() >= 500_000L) {
+        if (cand.isFile && cand.length() >= ModelPackCatalog.artifacts[0].minBytes) {
           try {
             cand.copyTo(activeModel, overwrite = true)
             break
@@ -42,16 +44,15 @@ internal class ModelPackStore(val context: Context) {
     }
 
     val activeVoices = File(active, "voices-v1.0.bin")
-    if (!activeVoices.isFile || activeVoices.length() < 100_000L) {
+    if (!activeVoices.isFile || activeVoices.length() < ModelPackCatalog.artifacts[1].minBytes) {
       val voiceCandidates = listOf(
-        File(staging, "voices-v1.0.bin"),
         File(root, "voices-v1.0.bin"),
         File(context.filesDir, "voices-v1.0.bin"),
         context.getExternalFilesDir(null)?.let { File(it, "voices-v1.0.bin") },
       ).filterNotNull()
 
       for (cand in voiceCandidates) {
-        if (cand.isFile && cand.length() >= 100_000L) {
+        if (cand.isFile && cand.length() >= ModelPackCatalog.artifacts[1].minBytes) {
           try {
             cand.copyTo(activeVoices, overwrite = true)
             break
@@ -60,7 +61,7 @@ internal class ModelPackStore(val context: Context) {
       }
     }
 
-    if (File(active, "kokoro-v1.0.onnx").length() >= 500_000L) {
+    if (File(active, "kokoro-v1.0.onnx").length() >= ModelPackCatalog.artifacts[0].minBytes) {
       try {
         File(active, ModelPackCatalog.COMPLETION_MARKER).writeText(
           "${ModelPackCatalog.PACK_VERSION}\n${ModelPackCatalog.SOURCE_REVISION}\n",
@@ -97,7 +98,7 @@ internal class ModelPackStore(val context: Context) {
   fun verifyStaging(onProgress: (Long) -> Unit) {
     var verified = 0L
     val onnxFile = File(staging, "kokoro-v1.0.onnx")
-    if (!onnxFile.isFile || onnxFile.length() < 500_000L) {
+    if (!onnxFile.isFile || onnxFile.length() < ModelPackCatalog.artifacts[0].minBytes) {
       onnxFile.delete()
       throw IllegalStateException("The Kokoro neural voice model is missing or incomplete. Please retry.")
     }
@@ -105,9 +106,10 @@ internal class ModelPackStore(val context: Context) {
     onProgress(verified)
 
     val voicesFile = File(staging, "voices-v1.0.bin")
-    if (voicesFile.exists() && voicesFile.length() < 100_000L) {
+    if (!voicesFile.isFile || voicesFile.length() < ModelPackCatalog.artifacts[1].minBytes) {
       voicesFile.delete()
-    } else if (voicesFile.exists()) {
+      error("Voice styles are incomplete. Please resume the download.")
+    } else {
       verified += voicesFile.length()
       onProgress(verified)
     }

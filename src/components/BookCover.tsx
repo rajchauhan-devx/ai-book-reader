@@ -1,146 +1,79 @@
 import React, { useState } from 'react';
 import { Image, StyleSheet, Text, View } from 'react-native';
-import { radius, spacing } from '../theme/tokens';
+import { BookOpen, Headphones } from 'lucide-react-native';
 import type { Book } from '../types/library';
 
 type Props = {
   book: Book;
   width?: number;
   height?: number;
+  cornerRadius?: number;
+  showCornerIcon?: boolean;
+  resizeMode?: 'cover' | 'contain';
 };
 
-export function BookCover({ book, width = 132, height = 190 }: Props) {
+export function BookCover({
+  book,
+  width = 132,
+  height = 190,
+  cornerRadius = 12,
+  showCornerIcon = true,
+  resizeMode = 'cover',
+}: Props) {
   const [failedUri, setFailedUri] = useState<string>();
   const imageUri = book.cover.imageUri;
+  const hasImage = Boolean(imageUri && imageUri !== failedUri);
+  const label = `${book.title} book cover${book.hasRecordedNarration ? ', original narration included' : ''}`;
+  const compact = width < 90;
 
-  const renderSpineEffects = () => (
-    <>
-      {/* Book spine lighting & 3D crease effects */}
-      <View style={styles.spineOuterEdge} pointerEvents="none" />
-      <View style={styles.spineHighlight} pointerEvents="none" />
-      <View style={styles.spineCrease} pointerEvents="none" />
-      <View style={styles.spineSheen} pointerEvents="none" />
-      {/* Right side page edge highlight */}
-      <View style={styles.rightPageRim} pointerEvents="none" />
-    </>
-  );
-
-  if (imageUri && imageUri !== failedUri) {
-    return (
-      <View
-        style={[
-          styles.container,
-          { width, height, backgroundColor: book.cover.background },
-        ]}
-      >
-        <Image
-          source={{ uri: imageUri }}
-          accessibilityLabel={`${book.title} book cover`}
-          accessibilityRole="image"
-          onError={() => setFailedUri(imageUri)}
-          resizeMode="cover"
-          style={[styles.image, { width, height }]}
-        />
-        {renderSpineEffects()}
-      </View>
-    );
-  }
+  const bgStyle =
+    hasImage && resizeMode === 'contain'
+      ? styles.transparentBg
+      : { backgroundColor: book.cover.background };
 
   return (
     <View
       accessibilityRole="image"
-      accessibilityLabel={`${book.title} book cover`}
+      accessibilityLabel={label}
       style={[
-        styles.container,
-        styles.fallbackCover,
-        { width, height, backgroundColor: book.cover.background },
+        styles.cover,
+        { width, height, borderRadius: cornerRadius },
+        bgStyle,
       ]}
     >
-      <View style={[styles.rule, { backgroundColor: book.cover.accent }]} />
-      <Text style={[styles.mark, { color: book.cover.accent }]}>
-        {book.cover.mark}
-      </Text>
-      <View style={styles.copy}>
-        <Text style={styles.title} numberOfLines={3}>
-          {book.title}
-        </Text>
-        <Text style={styles.author} numberOfLines={1}>
-          {book.author}
-        </Text>
-      </View>
-      {renderSpineEffects()}
+      {hasImage ? (
+        <Image
+          source={{ uri: imageUri! }}
+          onError={() => setFailedUri(imageUri)}
+          resizeMode={resizeMode}
+          style={StyleSheet.absoluteFill}
+        />
+      ) : (
+        <View style={[styles.fallback, !showCornerIcon && styles.titleOnly, compact && styles.compact]}>
+          <View style={[styles.orbit, { backgroundColor: book.cover.accent }]} />
+          {showCornerIcon && <BookOpen size={compact ? 20 : 30} color={book.hasRecordedNarration ? 'transparent' : '#FFFFFF'} strokeWidth={1.6} />}
+          {!compact && (
+            <Text style={styles.title} numberOfLines={3}>{book.title}</Text>
+          )}
+        </View>
+      )}
+      {showCornerIcon && book.hasRecordedNarration && (
+        <View pointerEvents="none" style={[styles.audioBadge, compact && styles.smallBadge]}>
+          <Headphones size={compact ? 12 : 16} strokeWidth={2.4} color="#182009" />
+        </View>
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    borderRadius: 9,
-    overflow: 'hidden',
-    position: 'relative',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.35,
-    shadowRadius: 14,
-    elevation: 8,
-  },
-  image: {
-    borderRadius: 9,
-  },
-  fallbackCover: {
-    padding: spacing.md,
-    justifyContent: 'space-between',
-  },
-  spineOuterEdge: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: 3,
-    backgroundColor: 'rgba(0, 0, 0, 0.40)',
-  },
-  spineHighlight: {
-    position: 'absolute',
-    left: 3,
-    top: 0,
-    bottom: 0,
-    width: 3,
-    backgroundColor: 'rgba(255, 255, 255, 0.28)',
-  },
-  spineCrease: {
-    position: 'absolute',
-    left: 6,
-    top: 0,
-    bottom: 0,
-    width: 2,
-    backgroundColor: 'rgba(0, 0, 0, 0.22)',
-  },
-  spineSheen: {
-    position: 'absolute',
-    left: 8,
-    top: 0,
-    bottom: 0,
-    width: 6,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-  },
-  rightPageRim: {
-    position: 'absolute',
-    right: 0,
-    top: 0,
-    bottom: 0,
-    width: 1.5,
-    backgroundColor: 'rgba(255, 255, 255, 0.25)',
-  },
-  rule: { width: 28, height: 3, borderRadius: 3 },
-  mark: {
-    position: 'absolute',
-    right: -4,
-    top: 42,
-    fontSize: 46,
-    fontWeight: '800',
-    opacity: 0.14,
-  },
-  copy: { gap: 6 },
-  title: { color: '#FFFFFF', fontSize: 15, lineHeight: 19, fontWeight: '700' },
-  author: { color: 'rgba(255,255,255,0.78)', fontSize: 11, lineHeight: 14 },
+  cover: { overflow: 'hidden' },
+  transparentBg: { backgroundColor: 'transparent' },
+  audioBadge: { position: 'absolute', top: 7, left: 7, width: 28, height: 28, borderRadius: 14, backgroundColor: '#D9F99D', borderWidth: 1, borderColor: '#253317', alignItems: 'center', justifyContent: 'center' },
+  smallBadge: { top: 2, left: 2, width: 19, height: 19, borderRadius: 10 },
+  fallback: { flex: 1, justifyContent: 'space-between', padding: 12 },
+  titleOnly: { justifyContent: 'flex-end' },
+  compact: { justifyContent: 'center', alignItems: 'center', padding: 2 },
+  orbit: { position: 'absolute', right: '-40%', top: '15%', width: '116%', aspectRatio: 1, borderRadius: 999, opacity: 0.26 },
+  title: { color: '#FFFFFF', fontSize: 14, lineHeight: 18, fontWeight: '800' },
 });

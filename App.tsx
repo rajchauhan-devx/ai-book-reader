@@ -1,3 +1,5 @@
+import {storageBackupService} from './src/services/storageBackup';
+import {AppState} from 'react-native';
 import React from 'react';
 import {ActivityIndicator, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
@@ -34,6 +36,14 @@ function App() {
 function AppContent() {
   const {colors, isDark} = useAppTheme();
   const {ready, hasCompletedOnboarding, completeOnboarding} = useAppBootstrap();
+  React.useEffect(() => {
+    if (!ready || !hasCompletedOnboarding) return;
+    const refresh = (soon = false) => storageBackupService.refreshAutomaticBackup?.(soon).catch(() => {});
+    refresh();
+    const timer = setInterval(() => refresh(), 60000);
+    const listener = AppState.addEventListener('change', state => refresh(state === 'background'));
+    return () => { clearInterval(timer); listener.remove(); };
+  }, [ready, hasCompletedOnboarding]);
 
   return (
     <>

@@ -1,422 +1,202 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  ActivityIndicator,
-  Alert,
-  FlatList,
-  Pressable,
-  Share,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
-import {
-  Bookmark,
-  ChevronRight,
-  Download,
-  Highlighter,
-  StickyNote,
-  Trash2,
-} from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Alert, Pressable, SectionList, Share, StyleSheet, Text, View } from 'react-native';
+import { Bookmark, Highlighter, Share2, StickyNote, Trash2 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Screen } from '../components/Screen';
-import {
-  annotationsService,
-  type AnnotationType,
-  type BookAnnotation,
-} from '../services/annotations';
+import { BookCover } from '../components/BookCover';
+import { useLibrary } from '../state/LibraryProvider';
+import { annotationsService, type AnnotationType, type BookAnnotation } from '../services/annotations';
 import { useAppTheme } from '../theme/ThemeProvider';
-import { radius, spacing, typography } from '../theme/tokens';
+import { typography } from '../theme/tokens';
 import type { RootStackParamList } from '../types/navigation';
+import type { Book } from '../types/library';
 
 type FilterTab = 'all' | AnnotationType;
+type SavedBook = { key: string; title: string; book?: Book; data: BookAnnotation[] };
 
-const TABS: { key: FilterTab; label: string }[] = [
-  { key: 'all', label: 'All' },
-  { key: 'bookmark', label: 'Bookmarks' },
-  { key: 'highlight', label: 'Highlights' },
-  { key: 'note', label: 'Notes' },
+const filters: { value: FilterTab; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'highlight', label: 'Highlights' },
+  { value: 'note', label: 'Notes' },
+  { value: 'bookmark', label: 'Bookmarks' },
 ];
 
+const annotationIcons = { bookmark: Bookmark, highlight: Highlighter, note: StickyNote };
+
 export function BookmarksScreen() {
-  const { colors, isDark } = useAppTheme();
+  const { colors } = useAppTheme();
+  const { books } = useLibrary();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const [selectedTab, setSelectedTab] = useState<FilterTab>('all');
+  const [filter, setFilter] = useState<FilterTab>('all');
   const [items, setItems] = useState<BookAnnotation[]>([]);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async () => {
     try {
-      const data = await annotationsService.list(
-        selectedTab === 'all' ? undefined : { type: selectedTab },
-      );
-      setItems(data);
-    } catch {
-      // Non-fatal
+      setItems(await annotationsService.list());
     } finally {
       setLoading(false);
     }
-  }, [selectedTab]);
+  }, []);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    const refresh = () => { load().catch(() => undefined); };
+    refresh();
+    return navigation.addListener?.('focus', refresh);
+  }, [load, navigation]);
 
-  const handleDelete = (item: BookAnnotation) => {
-    Alert.alert(
-      'Remove saved passage',
-      'Are you sure you want to remove this saved passage?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Remove',
-          style: 'destructive',
-          onPress: async () => {
-            await annotationsService.remove(item.id);
-            await loadData();
-          },
-        },
-      ],
-    );
-  };
+  const sections = useMemo(() => {
+    const groups = new Map<string, SavedBook>();
+    for (const item of items) {
+      if (filter !== 'all' && item.type !== filter) continue;
+      const group = groups.get(item.bookId);
+      if (group) group.data.push(item);
+      else {
+        const book = books.find(entry => entry.id === item.bookId);
+        groups.set(item.bookId, { key: item.bookId, title: book?.title ?? item.bookTitle, book, data: [item] });
+      }
+    }
+    return Array.from(groups.values());
+  }, [books, filter, items]);
 
-  const handleExport = async () => {
+  function remove(item: BookAnnotation) {
+    Alert.alert('Remove saved passage?', 'This removes the bookmark, highlight, or note from Saved.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Remove', style: 'destructive', onPress: async () => {
+        try {
+          await annotationsService.remove(item.id);
+          await load();
+        } catch {
+          Alert.alert('Passage could not be removed');
+        }
+      } },
+    ]);
+  }
+
+  async function exportSaved() {
     setExporting(true);
     try {
-      const markdown = await annotationsService.exportToMarkdown();
       await Share.share({
         title: 'AI Book Reader - Saved Passages',
-        message: markdown,
+        message: await annotationsService.exportToMarkdown(),
       });
     } catch {
-      // Non-fatal
+      Alert.alert('Saved passages could not be exported');
     } finally {
       setExporting(false);
     }
-  };
-
-  const getIcon = (type: AnnotationType) => {
-    switch (type) {
-      case 'bookmark':
-        return Bookmark;
-      case 'highlight':
-        return Highlighter;
-      case 'note':
-        return StickyNote;
-    }
-  };
+  }
 
   return (
-    <Screen contentStyle={styles.content}>
-      <View style={styles.headerRow}>
-        <View style={styles.headerCopy}>
-          <Text style={[styles.eyebrow, { color: colors.brand }]}>
-            YOUR COLLECTION
-          </Text>
-          <Text style={[styles.pageTitle, { color: colors.ink }]}>
-            Saved passages
-          </Text>
-        </View>
-
-        {items.length > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Export saved passages"
-            onPress={handleExport}
-            disabled={exporting}
-            style={[
-              styles.exportBtn,
-              { backgroundColor: colors.surface, borderColor: colors.border },
-            ]}
-          >
-            <Download size={18} color={colors.brand} />
-            <Text style={[styles.exportText, { color: colors.brand }]}>
-              Export
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-
-      <Text style={[styles.intro, { color: colors.inkMuted }]}>
-        Bookmarks, highlights, and notes saved while reading.
-      </Text>
-
-      {/* Filter Tabs */}
-      <View style={styles.tabBar}>
-        {TABS.map(tab => {
-          const isActive = selectedTab === tab.key;
+    <Screen scroll={false}>
+      <SectionList<BookAnnotation, SavedBook>
+        contentContainerStyle={styles.content}
+        sections={sections}
+        keyExtractor={item => item.id}
+        stickySectionHeadersEnabled={false}
+        ListHeaderComponent={
+          <>
+            <View style={styles.titleRow}>
+              <Text style={[typography.display, { color: colors.ink }]}>Saved</Text>
+              {items.length > 0 && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Export saved passages"
+                  onPress={exportSaved}
+                  disabled={exporting}
+                  style={styles.icon}
+                >
+                  <Share2 size={22} color={colors.ink} />
+                </Pressable>
+              )}
+            </View>
+            <View style={[styles.filters, { backgroundColor: colors.surfaceMuted }]}>
+              {filters.map(choice => {
+                const selected = filter === choice.value;
+                return (
+                  <Pressable
+                    key={choice.value}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Filter by ${choice.label}`}
+                    accessibilityState={{ selected }}
+                    onPress={() => setFilter(choice.value)}
+                    style={[styles.filter, selected && { backgroundColor: colors.action }]}
+                  >
+                    <Text style={[styles.filterLabel, { color: selected ? colors.onAction : colors.inkMuted }]}>{choice.label}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </>
+        }
+        ListEmptyComponent={
+          <View style={styles.empty}>
+            {loading ? <ActivityIndicator color={colors.brand} /> : (
+              <>
+                <Bookmark size={34} color={colors.brand} />
+                <Text style={[typography.sectionTitle, styles.centered, { color: colors.ink }]}>
+                  {items.length ? 'Nothing in this filter' : 'No saved passages yet'}
+                </Text>
+                {!items.length && (
+                  <Text style={[typography.body, styles.centered, { color: colors.inkMuted }]}>
+                    Tap a sentence while reading to bookmark it, highlight it, or add a note.
+                  </Text>
+                )}
+              </>
+            )}
+          </View>
+        }
+        renderSectionHeader={({ section }) => (
+          <View style={styles.group}>
+            {section.book ? <BookCover book={section.book} width={42} height={55} cornerRadius={8} /> : <Bookmark size={25} color={colors.brand} />}
+            <Text style={[typography.sectionTitle, styles.flex, { color: colors.ink }]}>{section.title}</Text>
+          </View>
+        )}
+        renderItem={({ item }) => {
+          const Icon = annotationIcons[item.type];
           return (
-            <Pressable
-              key={tab.key}
-              accessibilityRole="button"
-              accessibilityLabel={`Filter by ${tab.label}`}
-              onPress={() => setSelectedTab(tab.key)}
-              style={[
-                styles.tabItem,
-                {
-                  backgroundColor: isActive ? colors.brand : colors.surface,
-                  borderColor: isActive ? colors.brand : colors.border,
-                },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.tabText,
-                  { color: isActive ? colors.white : colors.ink },
-                ]}
-              >
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-
-      {/* List / Loading / Empty */}
-      {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color={colors.brand} />
-        </View>
-      ) : items.length === 0 ? (
-        <View
-          style={[
-            styles.emptyCard,
-            { backgroundColor: colors.surface, borderColor: colors.border },
-          ]}
-        >
-          <Bookmark size={36} color={colors.inkMuted} />
-          <Text style={[styles.emptyTitle, { color: colors.ink }]}>
-            No saved passages yet
-          </Text>
-          <Text style={[styles.emptyText, { color: colors.inkMuted }]}>
-            Tap any sentence while reading to bookmark it, highlight in color, or
-            add your thoughts.
-          </Text>
-        </View>
-      ) : (
-        <FlatList
-          data={items}
-          keyExtractor={item => item.id}
-          scrollEnabled={false}
-          contentContainerStyle={styles.list}
-          renderItem={({ item }) => {
-            const Icon = getIcon(item.type);
-            const dateStr = new Date(item.createdAt).toLocaleDateString();
-
-            return (
+            <View style={[styles.passage, item.type === 'highlight' && { backgroundColor: colors.brandSoft }]}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Open ${item.type} in ${item.bookTitle}`}
-                onPress={() =>
-                  navigation.navigate('Reader', {
-                    bookId: item.bookId,
-                    initialChapterId: item.chapterId,
-                    initialSentenceIndex: item.sentenceIndex,
-                  })
-                }
-                style={({ pressed }) => [
-                  styles.card,
-                  {
-                    backgroundColor: colors.surface,
-                    borderColor: colors.border,
-                    opacity: pressed ? 0.85 : 1,
-                  },
-                ]}
+                onPress={() => navigation.navigate('Reader', {
+                  bookId: item.bookId,
+                  initialChapterId: item.chapterId,
+                  initialSentenceIndex: item.sentenceIndex,
+                })}
+                style={styles.passageLink}
               >
-                <View
-                  style={[
-                    styles.iconBox,
-                    {
-                      backgroundColor:
-                        item.type === 'bookmark'
-                          ? colors.listenSoft
-                          : item.type === 'highlight'
-                          ? isDark
-                            ? '#3A3816'
-                            : '#FEF08A'
-                          : colors.brandSoft,
-                    },
-                  ]}
-                >
-                  <Icon
-                    size={20}
-                    color={
-                      item.type === 'bookmark'
-                        ? colors.listen
-                        : item.type === 'highlight'
-                        ? '#B45309'
-                        : colors.brand
-                    }
-                  />
+                <Icon size={17} color={colors.brand} />
+                <View style={styles.flex}>
+                  <Text style={[styles.excerpt, { color: colors.ink }]} numberOfLines={3}>{item.note || item.text}</Text>
+                  <Text style={[typography.small, { color: colors.inkMuted }]} numberOfLines={1}>{item.chapterTitle}</Text>
                 </View>
-
-                <View style={styles.cardBody}>
-                  <View style={styles.cardHeader}>
-                    <Text
-                      style={[
-                        styles.cardType,
-                        {
-                          color:
-                            item.type === 'bookmark'
-                              ? colors.listen
-                              : item.type === 'highlight'
-                              ? '#B45309'
-                              : colors.brand,
-                        },
-                      ]}
-                    >
-                      {item.type.toUpperCase()}
-                      {item.color ? ` · ${item.color.toUpperCase()}` : ''}
-                    </Text>
-
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Delete item"
-                      onPress={e => {
-                        e.stopPropagation();
-                        handleDelete(item);
-                      }}
-                      style={styles.deleteBtn}
-                    >
-                      <Trash2 size={16} color={colors.inkMuted} />
-                    </Pressable>
-                  </View>
-
-                  {item.text ? (
-                    <Text
-                      style={[styles.cardExcerpt, { color: colors.ink }]}
-                      numberOfLines={3}
-                    >
-                      “{item.text.trim()}”
-                    </Text>
-                  ) : null}
-
-                  {item.note ? (
-                    <View
-                      style={[
-                        styles.noteBox,
-                        {
-                          backgroundColor: colors.canvas,
-                          borderColor: colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={[styles.noteText, { color: colors.ink }]}>
-                        {item.note}
-                      </Text>
-                    </View>
-                  ) : null}
-
-                  <View style={styles.cardFooter}>
-                    <Text
-                      style={[styles.metaText, { color: colors.inkMuted }]}
-                      numberOfLines={1}
-                    >
-                      {item.bookTitle} · {item.chapterTitle}
-                    </Text>
-                    <Text style={[styles.metaDate, { color: colors.inkMuted }]}>
-                      {dateStr}
-                    </Text>
-                  </View>
-                </View>
-
-                <ChevronRight size={18} color={colors.inkMuted} style={styles.chevron} />
               </Pressable>
-            );
-          }}
-        />
-      )}
+              <Pressable accessibilityRole="button" accessibilityLabel="Delete item" onPress={() => remove(item)} style={styles.icon}>
+                <Trash2 size={16} color={colors.inkMuted} />
+              </Pressable>
+            </View>
+          );
+        }}
+      />
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  content: { padding: spacing.lg, paddingBottom: 120 },
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-  },
-  headerCopy: { flex: 1 },
-  eyebrow: { ...typography.small, fontWeight: '800', letterSpacing: 1.5 },
-  pageTitle: typography.pageTitle,
-  intro: { ...typography.body, marginTop: spacing.xs, maxWidth: 520 },
-  exportBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    gap: 6,
-  },
-  exportText: { fontSize: 13, fontWeight: '700' },
-  tabBar: {
-    flexDirection: 'row',
-    gap: spacing.xs,
-    marginTop: spacing.md,
-    marginBottom: spacing.md,
-  },
-  tabItem: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-  },
-  tabText: { fontSize: 13, fontWeight: '600' },
-  center: { padding: spacing.xxl, alignItems: 'center' },
-  emptyCard: {
-    marginTop: spacing.xl,
-    padding: spacing.xl,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    alignItems: 'center',
-    textAlign: 'center',
-    gap: spacing.xs,
-  },
-  emptyTitle: { fontSize: 17, fontWeight: '700', marginTop: spacing.xs },
-  emptyText: { fontSize: 14, textAlign: 'center', maxWidth: 300 },
-  list: { gap: spacing.sm },
-  card: {
-    borderRadius: radius.md,
-    borderWidth: 1,
-    padding: spacing.md,
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: spacing.sm,
-  },
-  iconBox: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  cardBody: { flex: 1, gap: 4 },
-  cardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  cardType: { fontSize: 10, fontWeight: '800', letterSpacing: 1.2 },
-  deleteBtn: { padding: 4 },
-  cardExcerpt: { ...typography.body, fontFamily: 'serif', fontSize: 14 },
-  noteBox: {
-    padding: spacing.xs,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    marginTop: 2,
-  },
-  noteText: { fontSize: 13, fontStyle: 'italic' },
-  cardFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  metaText: { fontSize: 12, flex: 1, marginRight: spacing.xs },
-  metaDate: { fontSize: 11 },
-  chevron: { alignSelf: 'center' },
+  content: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 26 },
+  titleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 },
+  icon: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  filters: { flexDirection: 'row', flexWrap: 'wrap', padding: 4, gap: 2, borderRadius: 22, alignSelf: 'stretch' },
+  filter: { flexGrow: 1, minHeight: 42, borderRadius: 24, paddingHorizontal: 8, alignItems: 'center', justifyContent: 'center' },
+  filterLabel: { fontSize: 12, fontWeight: '700' },
+  group: { flexDirection: 'row', gap: 12, alignItems: 'center', marginTop: 22, marginBottom: 8 },
+  passage: { flexDirection: 'row', alignItems: 'center', borderRadius: 15, marginVertical: 3 },
+  passageLink: { flex: 1, flexDirection: 'row', gap: 10, paddingVertical: 10, paddingLeft: 10, alignItems: 'flex-start' },
+  excerpt: { fontSize: 15, lineHeight: 21, fontWeight: '500', marginBottom: 2 },
+  flex: { flex: 1 },
+  empty: { minHeight: 230, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18, gap: 11 },
+  centered: { textAlign: 'center' },
 });

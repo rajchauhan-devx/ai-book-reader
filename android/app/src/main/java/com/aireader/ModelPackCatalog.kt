@@ -9,6 +9,7 @@ internal data class ModelArtifact(
 
 internal object ModelPackCatalog {
   const val PACK_VERSION = "kokoro-v1.0-onnx"
+  const val AUDIO_PIPELINE_VERSION = "kokoro-prosody-v4"
   const val SOURCE_REVISION = "model-files-v1.0"
   const val SOURCE_ROOT = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/$SOURCE_REVISION"
   const val COMPLETION_MARKER = ".verified"

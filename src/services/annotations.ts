@@ -106,6 +106,31 @@ async function saveAll(items: BookAnnotation[]): Promise<void> {
 }
 
 export const annotationsService = {
+  async mergeBackup(
+    entries: unknown[],
+    bookIdMap?: Record<string, string>,
+  ): Promise<number> {
+    const items = await loadAll();
+    const existingIds = new Set(items.map(item => item.id));
+    let added = 0;
+    for (const entry of entries) {
+      const item = normalizeAnnotation(entry);
+      if (!item || existingIds.has(item.id)) continue;
+      if (bookIdMap) {
+        const bookId = Object.prototype.hasOwnProperty.call(bookIdMap, item.bookId)
+          ? bookIdMap[item.bookId]
+          : undefined;
+        if (!bookId) continue;
+        item.bookId = bookId;
+      }
+      items.push(item);
+      existingIds.add(item.id);
+      added++;
+    }
+    if (added > 0) await saveAll(items);
+    return added;
+  },
+
   async list(filter?: AnnotationFilter): Promise<BookAnnotation[]> {
     const items = await loadAll();
     return items

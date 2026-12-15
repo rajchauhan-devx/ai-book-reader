@@ -5,13 +5,13 @@ import {
   StyleSheet,
   Switch,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import {
   AlertCircle,
   Archive,
   CheckCircle,
+  Cloud,
   DownloadCloud,
   FileCheck,
   UploadCloud,
@@ -23,22 +23,37 @@ import { useAppTheme } from '../theme/ThemeProvider';
 import { radius, spacing, typography } from '../theme/tokens';
 import {
   storageBackupService,
+  type BackupStatus,
   type BackupPreviewResult,
   type StorageBreakdown,
 } from '../services/storageBackup';
 import { annotationsService } from '../services/annotations';
+import { useLibrary } from '../state/LibraryProvider';
 
 export function BackupRestoreScreen() {
   const { colors } = useAppTheme();
+  const { refresh: refreshLibrary } = useLibrary();
   const [includeAudio, setIncludeAudio] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
-  const [restoreUriInput, setRestoreUriInput] = useState('');
+  const [restoreUri, setRestoreUri] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<BackupPreviewResult | null>(null);
   const [conflictStrategy, setConflictStrategy] = useState<'merge' | 'replace'>('merge');
   const [storageInfo, setStorageInfo] = useState<StorageBreakdown | null>(null);
   const [notesCount, setNotesCount] = useState(0);
+  const [automatic, setAutomatic] = useState<BackupStatus | null>(null);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const refreshStatus = useCallback(async () => {
+    try { setAutomatic(await storageBackupService.backupStatus?.()); } catch {}
+  }, []);
+  const update = async (action: 'connect' | 'save' | 'stop') => {
+    setAutoBusy(true);
+    try { await storageBackupService.automaticBackup(action); }
+    catch (e: any) { Alert.alert('Backup needs attention', e.message ?? 'Try another location.'); }
+    finally { await refreshStatus(); setAutoBusy(false); }
+  };
+  const busy = autoBusy || isExporting || isPreviewing || isRestoring;
 
   const refreshData = useCallback(async () => {
     try {
@@ -56,33 +71,46 @@ export function BackupRestoreScreen() {
   useFocusEffect(
     useCallback(() => {
       refreshData();
-    }, [refreshData]),
+      refreshStatus();
+      if (typeof storageBackupService.backupStatus !== 'function') return;
+      const interval = setInterval(refreshStatus, 10000);
+      return () => clearInterval(interval);
+    }, [refreshData, refreshStatus]),
   );
 
-  const handleExportBackup = async () => {
+  const handleExportBackup = async (share = false) => {
     setIsExporting(true);
     try {
-      const result = await storageBackupService.exportBackup(includeAudio);
+      const result = share
+        ? await storageBackupService.exportBackup(includeAudio)
+        : await storageBackupService.saveBackupToFile(includeAudio);
+      if (!result) return;
+      const size = (result.sizeBytes / (1024 * 1024)).toFixed(1);
       Alert.alert(
-        'Backup Created',
-        `Successfully exported ${result.bookCount} book(s) (${(result.sizeBytes / (1024 * 1024)).toFixed(1)} MB). Use the Android share menu to save the file to your desired storage location.`,
+        share ? 'Backup ready to share' : 'Backup saved',
+        share
+          ? 'Choose Save to Drive in the Android share menu. Check that the upload finishes before uninstalling.'
+          : `Saved ${result.bookCount} book(s) (${size} MB). If you chose Drive, check that the file is in My Drive before uninstalling.`,
       );
     } catch (err: any) {
       Alert.alert('Export Failed', err.message ?? 'Could not create backup archive.');
     } finally {
       setIsExporting(false);
+      refreshStatus();
     }
   };
 
-  const handleInspectBackup = async (uri: string) => {
-    if (!uri.trim()) {
-      Alert.alert('File Required', 'Please enter or select a valid backup file path or URI.');
-      return;
-    }
+  const handleInspectBackup = async () => {
     setIsPreviewing(true);
     try {
-      const preview = await storageBackupService.previewBackup(uri.trim());
+      const uri = await storageBackupService.chooseBackupFile();
+      if (!uri) return;
+      setRestoreUri(null);
+      setPreviewResult(null);
+      const preview = await storageBackupService.previewBackup(uri);
+      setRestoreUri(uri);
       setPreviewResult(preview);
+      setConflictStrategy('merge');
     } catch (err: any) {
       Alert.alert('Invalid Backup', err.message ?? 'Could not read this backup file.');
       setPreviewResult(null);
@@ -92,20 +120,20 @@ export function BackupRestoreScreen() {
   };
 
   const handleConfirmRestore = async () => {
-    if (!restoreUriInput.trim()) return;
+    if (!restoreUri) return;
     setIsRestoring(true);
     try {
       const result = await storageBackupService.restoreBackup(
-        restoreUriInput.trim(),
+        restoreUri,
         conflictStrategy,
       );
       Alert.alert(
         'Restore Complete',
-        `Restored ${result.restoredBooks} book(s) and ${result.annotationsRestored} note(s)/bookmark(s) into your library.`,
+        `Restored ${result.restoredBooks} book(s) and ${result.annotationsRestored} saved passage(s). Restored books may take a moment to prepare.`,
       );
       setPreviewResult(null);
-      setRestoreUriInput('');
-      await refreshData();
+      setRestoreUri(null);
+      await Promise.all([refreshData(), refreshLibrary()]);
     } catch (err: any) {
       Alert.alert('Restore Failed', err.message ?? 'Could not restore backup archive.');
     } finally {
@@ -118,13 +146,40 @@ export function BackupRestoreScreen() {
       {/* Overview Card */}
       <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <View style={styles.cardHeader}>
-          <Archive size={22} color={colors.brand} />
-          <Text style={[styles.cardTitle, { color: colors.ink }]}>Private Backup & Restore</Text>
+          <Cloud size={22} color={colors.brand} />
+          <Text style={[styles.cardTitle, { color: colors.ink }]}>Google Drive backup</Text>
         </View>
         <Text style={[styles.cardBody, { color: colors.inkMuted }]}>
-          Your library is 100% offline. Export your books, notes, highlights, and reading progress
-          into a single archive file that you can save to Google Drive, an SD card, or another phone.
+          Save your books, bookmarks, notes, highlights, and reading progress to Google Drive. After
+          reinstalling, choose the latest backup from the same Google account to restore your library.
+          For automatic updates, create a dedicated file in Drive. Android checks for changes periodically
+          and after you leave the app. Updates rewrite the whole library without generated audio and may use mobile data.
         </Text>
+      </View>
+
+      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+        <Text style={[styles.cardTitle, {color: colors.ink}]}>Automatic backup</Text>
+        <Text style={[styles.cardBody, {color: colors.inkMuted}]}>
+          {automatic?.enabled ? automatic.location + ' · Last verified ' + new Date(automatic.lastSaved).toLocaleString()
+            : 'Off · Choose a location that allows ongoing access. Keep a separate manual copy before uninstalling.'}
+        </Text>
+        {!!automatic?.error && <Text style={{color: colors.danger}}>{automatic.error}</Text>}
+        {automatic?.enabled && <>
+          <AppButton label={autoBusy ? 'Working…' : 'Back up now'} disabled={busy} onPress={() => update('save')} />
+          <Text style={[styles.cardBody, {color: colors.inkMuted}]}>
+            The file was checked on this device. Verify the upload in Drive before uninstalling.
+          </Text>
+        </>}
+        <AppButton label={automatic?.enabled ? 'Choose a new file' : 'Set up automatic backup'}
+          variant={automatic?.enabled ? 'secondary' : 'primary'}
+          disabled={busy} onPress={() => update('connect')} />
+        {automatic?.enabled && <Pressable accessibilityRole="button" disabled={busy}
+          onPress={() => update('stop')} style={{paddingVertical: 12}}>
+          <Text style={{color: colors.ink, textAlign: 'center'}}>Turn off automatic backup</Text>
+        </Pressable>}
+        {!!automatic?.manual && <Text style={{color: colors.inkMuted}}>
+          Last manual save · {new Date(automatic.manual).toLocaleString()}
+        </Text>}
       </View>
 
       {/* Export Section */}
@@ -132,7 +187,7 @@ export function BackupRestoreScreen() {
       <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <View style={styles.statsRow}>
           <Text style={[styles.statsText, { color: colors.ink }]}>
-            {storageInfo ? storageInfo.books.length : 0} book(s) · {notesCount} note(s) & bookmark(s)
+             {storageInfo?.books.length ?? 0} {storageInfo?.books.length === 1 ? 'book' : 'books'} · {notesCount} {notesCount === 1 ? 'saved passage' : 'saved passages'}
           </Text>
         </View>
 
@@ -143,7 +198,7 @@ export function BackupRestoreScreen() {
             <Text style={[styles.toggleHint, { color: colors.inkMuted }]}>
               {includeAudio
                 ? 'Backups will be much larger (audio included).'
-                : 'Recommended: Audio is omitted so backups stay small (<5 MB). Audio can be regenerated anytime.'}
+                : 'Keep backups smaller. You can regenerate speech audio after restoring.'}
             </Text>
           </View>
           <Switch
@@ -151,50 +206,46 @@ export function BackupRestoreScreen() {
             accessibilityLabel="Include speech audio in backup"
             value={includeAudio}
             onValueChange={setIncludeAudio}
+            disabled={busy}
             trackColor={{ false: colors.surfaceMuted, true: colors.brand }}
           />
         </View>
 
         <AppButton
-          label={isExporting ? 'Creating backup…' : 'Export private backup (.aireader.zip)'}
+          label={isExporting ? 'Preparing backup…' : 'Save backup file'}
           icon={UploadCloud}
-          onPress={handleExportBackup}
+          onPress={() => handleExportBackup()}
           fullWidth
-          disabled={isExporting}
+          disabled={busy}
         />
+        <AppButton
+          label="Share backup"
+          icon={Archive}
+          variant="secondary"
+          onPress={() => handleExportBackup(true)}
+          fullWidth
+          disabled={busy}
+          style={styles.secondaryButton}
+        />
+        <Text style={[styles.pickerHint, { color: colors.inkMuted }]}>
+          Choose Drive in the file picker. If Drive is missing, use Share backup and choose Save to Drive.
+        </Text>
       </View>
 
       {/* Restore Section */}
       <Text style={[styles.sectionTitle, { color: colors.ink }]}>Restore backup</Text>
       <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Text style={[styles.fieldLabel, { color: colors.ink }]}>Backup file path or URI</Text>
-        <TextInput
-          accessibilityRole="none"
-          accessibilityLabel="Backup file path input"
-          placeholder="/storage/emulated/0/Download/backup.aireader.zip"
-          placeholderTextColor={colors.inkMuted}
-          value={restoreUriInput}
-          onChangeText={setRestoreUriInput}
-          style={[
-            styles.input,
-            {
-              backgroundColor: colors.canvas,
-              borderColor: colors.border,
-              color: colors.ink,
-            },
-          ]}
-          autoCapitalize="none"
-          autoCorrect={false}
-        />
-
         <AppButton
-          label={isPreviewing ? 'Inspecting archive…' : 'Preview backup contents'}
+          label={isPreviewing ? 'Opening backup…' : 'Choose backup file'}
           icon={DownloadCloud}
           variant="secondary"
-          onPress={() => handleInspectBackup(restoreUriInput)}
+          onPress={handleInspectBackup}
           fullWidth
-          disabled={isPreviewing || !restoreUriInput.trim()}
+          disabled={busy}
         />
+        <Text style={[styles.pickerHint, { color: colors.inkMuted }]}>
+          Open Drive in the file picker, then select an .aireader.zip backup.
+        </Text>
 
         {/* Restore Preview Card */}
         {previewResult && (
@@ -216,7 +267,7 @@ export function BackupRestoreScreen() {
               • Audio included: {previewResult.hasAudio ? 'Yes' : 'No (Text & Notes only)'}
             </Text>
             <Text style={[styles.previewDetail, { color: colors.ink }]}>
-              • Required storage: {(previewResult.totalSizeBytes / (1024 * 1024)).toFixed(1)} MB
+              • Original book files: {(previewResult.totalSizeBytes / (1024 * 1024)).toFixed(1)} MB
             </Text>
             {previewResult.createdAt ? (
               <Text style={[styles.previewDetail, { color: colors.inkMuted }]}>
@@ -280,7 +331,7 @@ export function BackupRestoreScreen() {
               icon={CheckCircle}
               onPress={handleConfirmRestore}
               fullWidth
-              disabled={isRestoring}
+              disabled={busy}
             />
           </View>
         )}
@@ -316,15 +367,8 @@ const styles = StyleSheet.create({
   toggleCopy: { flex: 1 },
   toggleLabel: { ...typography.label, fontSize: 13 },
   toggleHint: { ...typography.small, fontSize: 11, marginTop: 2 },
-  fieldLabel: { ...typography.label, fontSize: 12, marginBottom: spacing.xxs },
-  input: {
-    height: 48,
-    borderWidth: 1,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.sm,
-    fontSize: 13,
-    marginBottom: spacing.md,
-  },
+  secondaryButton: { marginTop: spacing.sm },
+  pickerHint: { ...typography.small, marginTop: spacing.sm },
   previewCard: {
     marginTop: spacing.md,
     padding: spacing.md,

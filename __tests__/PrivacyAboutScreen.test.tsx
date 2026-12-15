@@ -46,7 +46,8 @@ describe('PrivacyAboutScreen', () => {
     const flattenedText = textNodes.flat(Infinity).join(' ');
 
     expect(flattenedText).toContain('Offline Manifesto');
-    expect(flattenedText).toContain('100% Local Processing');
+    expect(flattenedText).toContain('Private library');
+    expect(flattenedText).toContain('Azure Speech');
     expect(flattenedText).toContain('Zero Telemetry & Tracking');
     expect(flattenedText).toContain('Local On-Device Speech Synthesis');
     expect(flattenedText).toContain('Diagnostics Export');

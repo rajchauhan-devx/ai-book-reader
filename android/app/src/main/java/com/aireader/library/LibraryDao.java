@@ -5,12 +5,16 @@ import androidx.room.Dao;
 import androidx.room.Insert;
 import androidx.room.OnConflictStrategy;
 import androidx.room.Query;
+import androidx.room.Update;
 import java.util.List;
 
 @Dao
 public interface LibraryDao {
   @Query("SELECT * FROM books WHERE importState != 'deleting' ORDER BY COALESCE(lastOpenedAt, updatedAt) DESC")
   List<BookEntity> listBooks();
+
+  @Query("SELECT COALESCE(SUM(length(b.text)), 0) FROM content_blocks b JOIN chapters c ON c.id = b.chapterId WHERE c.bookId = :bookId")
+  long characterCount(String bookId);
 
   @Query("SELECT * FROM books WHERE importState = 'deleting'")
   List<BookEntity> listDeletingBooks();
@@ -28,6 +32,8 @@ public interface LibraryDao {
 
   @Insert(onConflict = OnConflictStrategy.ABORT)
   void insertBook(BookEntity book);
+
+  @Update void updateBookFromBackup(BookEntity book);
 
   @Query("DELETE FROM books WHERE id = :bookId")
   int deleteBook(String bookId);
@@ -65,6 +71,9 @@ public interface LibraryDao {
   @Query("SELECT * FROM chapters WHERE bookId = :bookId AND id = :chapterId LIMIT 1")
   ChapterEntity getChapter(String bookId, String chapterId);
 
+  @Query("SELECT * FROM content_blocks WHERE chapterId = :chapterId ORDER BY ordinal")
+  List<ContentBlockEntity> chapterBlocks(String chapterId);
+
   @Query("SELECT * FROM content_blocks WHERE chapterId = :chapterId ORDER BY ordinal LIMIT :limit OFFSET :offset")
   List<ContentBlockEntity> getBlocks(String chapterId, int offset, int limit);
 
@@ -86,6 +95,9 @@ public interface LibraryDao {
   @Query("UPDATE books SET title = CASE WHEN metadataEdited = 0 THEN COALESCE(:title, title) ELSE title END, author = CASE WHEN metadataEdited = 0 THEN COALESCE(:author, author) ELSE author END, coverImagePath = COALESCE(:coverPath, coverImagePath), parsingWarnings = :warnings, previewChapterId = :chapterId, previewBlockOffset = :offset, progressPercent = :progress WHERE id = :bookId")
   void applyDocumentInfo(String bookId, String title, String author, String coverPath, String warnings, String chapterId, int offset, int progress);
 
+  @Query("UPDATE books SET coverImagePath = :coverPath WHERE id = :bookId AND importState != 'deleting'")
+  int updateCoverImagePath(String bookId, @Nullable String coverPath);
+
   @Query("UPDATE books SET previewChapterId = :chapterId, previewBlockOffset = :offset, progressPercent = :progress, lastOpenedAt = :now WHERE id = :bookId AND parserVersion IS NOT NULL AND importState != 'deleting'")
   int savePreview(String bookId, String chapterId, int offset, int progress, long now);
 
@@ -100,6 +112,9 @@ public interface LibraryDao {
 
   @Query("SELECT * FROM sentences WHERE blockId = :blockId ORDER BY ordinal")
   List<SentenceEntity> blockSentences(String blockId);
+
+  @Query("SELECT * FROM sentences WHERE blockId IN (:blockIds) ORDER BY ordinal")
+  List<SentenceEntity> blocksSentences(List<String> blockIds);
 
   @Query("SELECT COUNT(*) FROM sentences s INNER JOIN content_blocks b ON b.id = s.blockId WHERE b.chapterId = :chapterId AND b.ordinal < :blockOrdinal")
   int countSentencesBeforeBlock(String chapterId, int blockOrdinal);

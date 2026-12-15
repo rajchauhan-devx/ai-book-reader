@@ -4,6 +4,24 @@ import {
 } from '../src/services/narrationEngine';
 
 describe('narration engine bridge values', () => {
+  it('supports battery, balanced, and quality performance modes', () => {
+    for (const mode of ['battery', 'balanced', 'quality'] as const) {
+      expect(
+        normalizeNarrationSnapshot({
+          state: 'idle',
+          progress: 0,
+          message: 'Ready',
+          performanceMode: mode,
+          modelInstalled: true,
+          running: false,
+          engine: 'kokoro',
+          batteryPercent: 90,
+          thermalStatus: 0,
+        }).performanceMode,
+      ).toBe(mode);
+    }
+  });
+
   it('clamps progress and accepts supported engine states', () => {
     expect(
       normalizeNarrationSnapshot({

@@ -35,7 +35,7 @@ export function AppButton({
   const {colors} = useAppTheme();
   const isPrimary = variant === 'primary';
   const isSecondary = variant === 'secondary';
-  const foreground = isPrimary ? colors.white : colors.ink;
+  const foreground = isPrimary ? colors.onAction : colors.ink;
 
   return (
     <Pressable
@@ -50,12 +50,12 @@ export function AppButton({
         {
           backgroundColor: isPrimary
             ? pressed
-              ? colors.brandPressed
-              : colors.brand
+              ? colors.actionPressed
+              : colors.action
             : isSecondary
-              ? colors.surface
+              ? colors.surfaceMuted
               : 'transparent',
-          borderColor: isSecondary ? colors.border : 'transparent',
+          borderColor: 'transparent',
           opacity: disabled ? 0.48 : 1,
         },
         style,

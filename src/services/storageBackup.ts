@@ -1,6 +1,7 @@
 import { NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { annotationsService } from './annotations';
+import { categoriesService } from './categories';
 import { preferencesRepository } from './preferences';
 import { readerPreferencesRepository } from './readerPreferences';
 import { modelDownloadService } from './modelDownload';
@@ -47,6 +48,10 @@ export type BackupRestoreResult = {
   restoredBooks: number;
   annotationsRestored: number;
   preferencesRestored: boolean;
+};
+
+export type BackupStatus = {
+  enabled: boolean; location: string; lastSaved: number; manual: number; error?: string;
 };
 
 const getNative = () => NativeModules.StorageBackup;
@@ -101,20 +106,67 @@ class StorageBackupService {
     }
   }
 
-  async exportBackup(includeAudio: boolean = false): Promise<BackupExportResult> {
-    const [annotations, theme, readerPrefs] = await Promise.all([
-      annotationsService.list().catch(() => []),
-      preferencesRepository.getTheme().catch(() => 'system' as const),
-      readerPreferencesRepository.get().catch(() => null),
+  async backupStatus(): Promise<BackupStatus | null> {
+    return (await getNative()?.backupStatus?.()) ?? null;
+  }
+
+  async automaticBackup(action: 'connect' | 'save' | 'stop') {
+    const native = getNative();
+    if (!native?.configureAutoBackup) throw new Error('Install the updated Android reader first.');
+    if (action === 'stop') return native.stopAutoBackup();
+    const {annotations, preferences} = await this.backupMetadata();
+    return action === 'connect'
+      ? native.configureAutoBackup(annotations, preferences)
+      : native.updateAutoBackup(annotations, preferences);
+  }
+
+  async refreshAutomaticBackup(soon = false) {
+    if (!(await this.backupStatus())?.enabled) return;
+    const {annotations, preferences} = await this.backupMetadata();
+    await getNative().updateBackupMetadata(annotations, preferences, soon);
+  }
+
+  private async backupMetadata() {
+    const [annotations, theme, readerPrefs, categories] = await Promise.all([
+      annotationsService.list(),
+      preferencesRepository.getTheme(),
+      readerPreferencesRepository.get(),
+      categoriesService.getCategories(),
     ]);
 
-    const annotationsJson = JSON.stringify(annotations);
-    const preferencesJson = JSON.stringify({
-      theme,
-      readerPreferences: readerPrefs,
-    });
+    const extra: Record<string, string> = {};
+    const keys = (await AsyncStorage.getAllKeys?.() ?? []).slice().sort();
+    for (const key of keys) {
+      if (!/^@ai-book-reader\/(narration-preferences(:[\w-]+)?|voice-favorites|reading-goal)$/.test(key)) continue;
+      const value = await AsyncStorage.getItem(key);
+      if (value) extra[key] = value;
+    }
+    const speech = await NativeModules.NarrationEngine?.speechSettings?.('');
+    return {
+      annotations: JSON.stringify(annotations),
+      preferences: JSON.stringify({theme, readerPreferences: readerPrefs, categories,
+        ...(Object.keys(extra).length ? {extra} : {}),
+        ...(speech?.dictionary ? {dictionary: speech.dictionary} : {}),
+      }),
+    };
+  }
 
-    if (!getNative()) {
+  async saveBackupToFile(includeAudio = false): Promise<BackupExportResult | null> {
+    const native = getNative();
+    if (!native?.saveBackupToFile) throw new Error('The Android file picker is unavailable in this build.');
+    const {annotations, preferences} = await this.backupMetadata();
+    return native.saveBackupToFile(includeAudio, annotations, preferences);
+  }
+
+  async chooseBackupFile(): Promise<string | null> {
+    const native = getNative();
+    if (!native?.chooseBackupFile) throw new Error('The Android file picker is unavailable in this build.');
+    return native.chooseBackupFile();
+  }
+
+  async exportBackup(includeAudio: boolean = false): Promise<BackupExportResult> {
+    const native = getNative();
+    if (!native) {
       return {
         filePath: '/mock/backup.zip',
         uri: 'file:///mock/backup.zip',
@@ -123,11 +175,8 @@ class StorageBackupService {
       };
     }
 
-    return await getNative().exportBackup(
-      includeAudio,
-      annotationsJson,
-      preferencesJson,
-    );
+    const {annotations, preferences} = await this.backupMetadata();
+    return native.exportBackup(includeAudio, annotations, preferences);
   }
 
   async previewBackup(fileUri: string): Promise<BackupPreviewResult> {
@@ -177,14 +226,7 @@ class StorageBackupService {
       try {
         const importedAnnotations = JSON.parse(nativeResult.annotationsJson);
         if (Array.isArray(importedAnnotations)) {
-          const current = await annotationsService.list();
-          const existingIds = new Set(current.map(a => a.id));
-          for (const ann of importedAnnotations) {
-            if (!existingIds.has(ann.id)) {
-              await annotationsService.add(ann);
-              annotationsRestored++;
-            }
-          }
+          annotationsRestored = await annotationsService.mergeBackup(importedAnnotations, nativeResult.bookIdMap);
         }
       } catch {
         // Non-blocking
@@ -195,11 +237,26 @@ class StorageBackupService {
     if (nativeResult.preferencesJson) {
       try {
         const prefs = JSON.parse(nativeResult.preferencesJson);
-        if (prefs.theme) {
+        if (['light', 'dark', 'system'].includes(prefs.theme)) {
           await preferencesRepository.setTheme(prefs.theme);
         }
         if (prefs.readerPreferences) {
           await readerPreferencesRepository.set(prefs.readerPreferences);
+        }
+        if (Array.isArray(prefs.categories)) {
+          for (const name of prefs.categories) {
+            if (typeof name === 'string') await categoriesService.addCategory(name);
+          }
+        }
+        if (typeof prefs.dictionary === 'string' && prefs.dictionary.length <= 4000) {
+          await NativeModules.NarrationEngine?.saveDictionary?.(prefs.dictionary);
+        }
+        for (const [name, value] of Object.entries(prefs.extra ?? {})) {
+          if (typeof value !== 'string' || value.length > 16384 ||
+              !/^@ai-book-reader\/(narration-preferences(:[\w-]+)?|voice-favorites|reading-goal)$/.test(name)) continue;
+          const [prefix, id] = name.split(':');
+          const key = id ? prefix + ':' + (nativeResult.bookIdMap?.[id] ?? id) : name;
+          if (conflictStrategy === 'replace' || !(await AsyncStorage.getItem(key))) await AsyncStorage.setItem(key, value);
         }
         preferencesRestored = true;
       } catch {

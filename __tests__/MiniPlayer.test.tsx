@@ -107,6 +107,7 @@ describe('MiniPlayer', () => {
       bookId: 'book-42',
       initialChapterId: 'chap-9',
       initialSentenceIndex: 2,
+      mode: 'audiobook',
     });
   });
 
@@ -132,11 +133,19 @@ describe('MiniPlayer', () => {
     expect(mockPause).toHaveBeenCalled();
 
     const rewBtn = renderer!.root.findByProps({
-      accessibilityLabel: 'Rewind 15 seconds',
+      accessibilityLabel: 'Rewind 10 seconds',
     });
     act(() => {
       rewBtn.props.onPress();
     });
-    expect(mockSkipTime).toHaveBeenCalledWith(-15000);
+    expect(mockSkipTime).toHaveBeenCalledWith(-10000);
+
+    const fwdBtn = renderer!.root.findByProps({
+      accessibilityLabel: 'Fast forward 10 seconds',
+    });
+    act(() => {
+      fwdBtn.props.onPress();
+    });
+    expect(mockSkipTime).toHaveBeenCalledWith(10000);
   });
 });

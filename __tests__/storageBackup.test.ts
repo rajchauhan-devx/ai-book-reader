@@ -14,7 +14,7 @@ jest.mock('../src/services/annotations', () => ({
     list: jest.fn().mockResolvedValue([
       { id: 'ann-1', bookId: 'b-1', text: 'Important quote', type: 'bookmark' },
     ]),
-    add: jest.fn().mockResolvedValue(undefined),
+    mergeBackup: jest.fn().mockResolvedValue(1),
     save: jest.fn().mockResolvedValue(undefined),
   },
 }));

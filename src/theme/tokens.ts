@@ -1,45 +1,54 @@
-export const lightColors = {
-  canvas: '#FBF9F5',
-  surface: '#FFFFFF',
-  surfaceElevated: '#FFFFFF',
-  surfaceMuted: '#F2EDE4',
-  ink: '#1A1816',
-  inkMuted: '#78716C',
-  brand: '#059669',
-  brandPressed: '#047857',
-  brandSoft: 'rgba(5, 150, 105, 0.12)',
-  listen: '#D97706',
-  listenSoft: 'rgba(217, 119, 6, 0.14)',
-  highlight: '#FEF08A',
-  danger: '#DC2626',
-  success: '#059669',
-  border: '#E8E2D7',
+const actionColors = {
+  action: '#DEF85D',
+  actionPressed: '#C8DF4C',
+  onAction: '#15161B',
   white: '#FFFFFF',
-  overlay: 'rgba(26, 24, 22, 0.50)',
-  tabBar: '#FFFFFF',
-  bookCoverBg: '#EDE7DC',
+} as const;
+
+export const lightColors = {
+  ...actionColors,
+  canvas: '#F3F3EF',
+  surface: '#FAFAF7',
+  surfaceElevated: '#FFFFFF',
+  surfaceMuted: '#E7E8E4',
+  ink: '#202026',
+  inkMuted: '#585B66',
+  brand: '#425815',
+  brandPressed: '#33450E',
+  onBrand: '#FFFFFF',
+  brandSoft: '#E5EEC9',
+  listen: '#425815',
+  listenSoft: '#E5EEC9',
+  highlight: '#E4F58F',
+  danger: '#B32628',
+  success: '#425815',
+  border: '#DADCD7',
+  overlay: 'rgba(15, 16, 21, 0.58)',
+  tabBar: '#E7E8E4',
+  bookCoverBg: '#E0E2E0',
 } as const;
 
 export const darkColors = {
-  canvas: '#0E1013',
-  surface: '#16191F',
-  surfaceElevated: '#1D222A',
-  surfaceMuted: '#222832',
-  ink: '#F4F4F6',
-  inkMuted: '#969CA6',
-  brand: '#10B981',
-  brandPressed: '#059669',
-  brandSoft: 'rgba(16, 185, 129, 0.15)',
-  listen: '#F59E0B',
-  listenSoft: 'rgba(245, 158, 11, 0.16)',
-  highlight: 'rgba(245, 158, 11, 0.22)',
-  danger: '#EF4444',
-  success: '#10B981',
-  border: '#242A34',
-  white: '#FFFFFF',
-  overlay: 'rgba(0, 0, 0, 0.75)',
-  tabBar: '#121419',
-  bookCoverBg: '#1B2028',
+  ...actionColors,
+  canvas: '#15161B',
+  surface: '#1C1E25',
+  surfaceElevated: '#282A34',
+  surfaceMuted: '#24262F',
+  ink: '#F7F8FA',
+  inkMuted: '#B0B3BF',
+  brand: actionColors.action,
+  brandPressed: actionColors.actionPressed,
+  onBrand: actionColors.onAction,
+  brandSoft: 'rgba(222, 248, 93, 0.14)',
+  listen: actionColors.action,
+  listenSoft: 'rgba(222, 248, 93, 0.14)',
+  highlight: '#39441F',
+  danger: '#FF939A',
+  success: actionColors.action,
+  border: '#383A45',
+  overlay: 'rgba(5, 6, 9, 0.72)',
+  tabBar: '#24262F',
+  bookCoverBg: '#22243B',
 } as const;
 
 export const spacing = {
@@ -63,9 +72,9 @@ export const radius = {
 } as const;
 
 export const typography = {
-  display: { fontSize: 32, lineHeight: 38, fontWeight: '800' as const, letterSpacing: -0.5 },
+  display: { fontSize: 36, lineHeight: 42, fontWeight: '800' as const, letterSpacing: -1.35 },
   pageTitle: { fontSize: 26, lineHeight: 32, fontWeight: '700' as const, letterSpacing: -0.3 },
-  sectionTitle: { fontSize: 19, lineHeight: 25, fontWeight: '700' as const, letterSpacing: -0.2 },
+  sectionTitle: { fontSize: 22, lineHeight: 28, fontWeight: '700' as const, letterSpacing: -0.55 },
   title: { fontSize: 16, lineHeight: 22, fontWeight: '600' as const },
   body: { fontSize: 15, lineHeight: 23, fontWeight: '400' as const },
   label: { fontSize: 14, lineHeight: 20, fontWeight: '600' as const },
@@ -74,5 +83,7 @@ export const typography = {
   reader: { fontSize: 19, lineHeight: 32, fontWeight: '400' as const },
 } as const;
 
-export type AppColors = typeof lightColors | typeof darkColors;
+export type AppColors = {
+  [K in keyof typeof lightColors]: string;
+};
 export type ThemePreference = 'system' | 'light' | 'dark';

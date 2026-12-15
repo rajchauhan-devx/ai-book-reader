@@ -60,4 +60,41 @@ class EpubBookParserTest {
     val ncx="<ncx><navMap><navPoint><navLabel><text>NCX chapter</text></navLabel><content src='first.xhtml#one'/></navPoint></navMap></ncx>"
     assertEquals("NCX chapter",parse(fixture(mapOf("OPS/book.opf" to opf,"OPS/toc.ncx" to ncx),version=2)).chapters.first().title)
   }
+
+  @Test fun extractsCoversAcrossEpubFormatsAndWrappers() {
+    val bytesA = byteArrayOf(1, 2, 3, 4, 5)
+    val bytesB = byteArrayOf(9, 8, 7, 6)
+
+    // 1. EPUB 3 cover-image property + image/jpg media-type
+    val epub3File = fixture(mapOf(
+      "OPS/book.opf" to "<package version='3.0'><metadata><dc:title>B</dc:title></metadata><manifest><item id='c' href='img/front.jpg' media-type='image/jpg' properties='cover-image'/><item id='a' href='first.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='a'/></spine></package>",
+      "OPS/img/front.jpg" to String(bytesA, Charsets.ISO_8859_1),
+    ))
+    try {
+      assertArrayEquals(bytesA, EpubBookParser.extractCoverFromFile(epub3File))
+      assertArrayEquals(bytesA, EpubBookParser.parse(epub3File, "hash-1").cover)
+    } finally { epub3File.delete() }
+
+    // 2. Meta cover referencing XHTML wrapper with SVG <image xlink:href>
+    val wrapperFile = fixture(mapOf(
+      "OPS/book.opf" to "<package version='2.0'><metadata><meta name='cover' content='wrap'/></metadata><manifest><item id='wrap' href='cover.xhtml' media-type='application/xhtml+xml'/><item id='img' href='art/pic.png' media-type='image/png'/><item id='a' href='first.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='a'/></spine></package>",
+      "OPS/cover.xhtml" to "<html><body><svg><image xlink:href='art/pic.png'/></svg></body></html>",
+      "OPS/art/pic.png" to String(bytesB, Charsets.ISO_8859_1),
+    ), version = 2)
+    try {
+      assertArrayEquals(bytesB, EpubBookParser.extractCoverFromFile(wrapperFile))
+      assertArrayEquals(bytesB, EpubBookParser.parse(wrapperFile, "hash-2").cover)
+    } finally { wrapperFile.delete() }
+
+    // 3. First spine cover wrapper page with <img>
+    val spineImgFile = fixture(mapOf(
+      "OPS/book.opf" to "<package version='3.0'><manifest><item id='titlep' href='title.xhtml' media-type='application/xhtml+xml'/><item id='art' href='hero.webp' media-type='image/webp'/><item id='a' href='first.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='titlep'/><itemref idref='a'/></spine></package>",
+      "OPS/title.xhtml" to "<html><body><div><img src='hero.webp'/></div></body></html>",
+      "OPS/hero.webp" to String(bytesA, Charsets.ISO_8859_1),
+    ))
+    try {
+      assertArrayEquals(bytesA, EpubBookParser.extractCoverFromFile(spineImgFile))
+      assertArrayEquals(bytesA, EpubBookParser.parse(spineImgFile, "hash-3").cover)
+    } finally { spineImgFile.delete() }
+  }
 }

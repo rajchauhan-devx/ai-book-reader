@@ -23,10 +23,14 @@ import androidx.work.WorkManager
 import com.aireader.library.LibraryDatabase
 import com.aireader.narration.AudioCacheStore
 import com.aireader.narration.AudioDecoder
+import com.aireader.narration.AudioPostProcessor
 import com.aireader.narration.ChapterNarrationWorker
+import com.aireader.narration.NarrationSynthesizer
+import com.aireader.narration.SentenceProsodyPlanner
 import com.aireader.narration.TextNormalizer
 import com.aireader.narration.VoiceCatalog
 import com.aireader.narration.VoiceProfile
+import com.aireader.player.NarrationPlaybackService
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.BaseActivityEventListener
@@ -43,13 +47,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class PerformanceMode {
+  BATTERY,
   BALANCED,
-  QUALITY,
-  SPEED;
+  QUALITY;
 
   companion object {
     fun from(value: String?): PerformanceMode {
-      return entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: BALANCED
+      return when (value?.trim()?.lowercase()) {
+        "battery" -> BATTERY
+        "quality", "speed" -> QUALITY
+        "balanced" -> BALANCED
+        else -> BALANCED
+      }
     }
   }
 }
@@ -62,6 +71,29 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
     private const val PREF_MODE = "performance-mode"
     private const val SAMPLE_TEXT = "Look, every great story begins with a single page, and a voice that makes the characters feel truly alive."
     private const val PICK_AUDIO_REQUEST = 4102
+
+    fun readPerformanceMode(context: Context): PerformanceMode {
+      val value = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        .getString(PREF_MODE, "balanced") ?: "balanced"
+      return PerformanceMode.from(value)
+    }
+
+    fun threadsForMode(mode: PerformanceMode): Int {
+      val cpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+      return when (mode) {
+        PerformanceMode.BATTERY -> 2.coerceAtMost(cpus)
+        PerformanceMode.BALANCED -> 3.coerceAtMost(cpus)
+        PerformanceMode.QUALITY -> 4.coerceAtMost(cpus)
+      }
+    }
+
+    fun pageSizeForMode(mode: PerformanceMode): Int {
+      return when (mode) {
+        PerformanceMode.BATTERY -> 8
+        PerformanceMode.BALANCED -> 15
+        PerformanceMode.QUALITY -> 25
+      }
+    }
   }
 
   private val executor = Executors.newSingleThreadExecutor()
@@ -153,19 +185,68 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
     val mode = PerformanceMode.from(value)
     reactApplicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
       .edit().putString(PREF_MODE, mode.name.lowercase()).apply()
+    val threads = threadsForMode(mode)
+    engine?.updateThreadCount(threads)
+    if (NarrationPlaybackService.isServiceActive) {
+      val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
+        action = NarrationPlaybackService.ACTION_SET_PERFORMANCE_MODE
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        try {
+          reactApplicationContext.startService(intent)
+        } catch (_: Exception) {}
+      } else {
+        reactApplicationContext.startService(intent)
+      }
+    }
+    emitStatusUpdate()
     promise.resolve(mode.name.lowercase())
   }
 
   @ReactMethod
-  fun testVoice(text: String?, preferNatural: Boolean, voiceId: String?, promise: Promise) {
+  fun speechSettings(bookId: String, promise: Promise) {
+    promise.resolve(Arguments.createMap().apply {
+      putString("dictionary", SpeechOptions.rules(reactApplicationContext))
+      putString("cloud", SpeechOptions.cloud(reactApplicationContext, bookId))
+    })
+  }
+
+  @ReactMethod
+  fun saveDictionary(text: String, promise: Promise) {
+    try {
+      SpeechOptions.setRules(reactApplicationContext, text)
+      promise.resolve(true)
+    } catch (e: Exception) { promise.reject("DICTIONARY", e) }
+  }
+
+  @ReactMethod
+  fun setOnlineVoice(bookId: String, voice: String, region: String, key: String, promise: Promise) {
+    executor.execute {
+      try {
+        SpeechOptions.configure(reactApplicationContext, bookId, voice, region, key)
+        promise.resolve(true)
+      } catch (e: Exception) { promise.reject("CLOUD_SETUP", "Check your Azure Speech region and key.", e) }
+    }
+  }
+
+  @ReactMethod
+  fun testVoice(
+    text: String?,
+    preferNatural: Boolean,
+    voiceId: String?,
+    expression: String?,
+    promise: Promise,
+  ) {
     if (!running.compareAndSet(false, true)) {
       promise.reject("VOICE_BUSY", "A voice test is already running.")
       return
     }
     stopPlayback()
     cancelled.set(false)
-    val sample = text?.trim()?.takeIf { it.isNotEmpty() }?.take(360) ?: SAMPLE_TEXT
-    val requestedVoice = VoiceCatalog.findVoice(voiceId)
+    val defaults = NarrationPlaybackService.getLatestSnapshot(reactApplicationContext)
+    val rawSample = text?.trim()?.takeIf { it.isNotEmpty() }?.take(360) ?: SAMPLE_TEXT
+    val requestedVoice = VoiceCatalog.findVoice(voiceId?.takeIf { it.isNotBlank() } ?: defaults.voiceId)
+    val requestedExpr = VoiceCatalog.findExpression(expression?.takeIf { it.isNotBlank() } ?: defaults.expression)
 
     executor.execute {
       var playbackStarted = false
@@ -190,17 +271,41 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
 
         emit("preparing", 0.02, "Preparing Kokoro neural voice (${requestedVoice.name})", "kokoro")
         if (cancelled.get()) throw InterruptedException("Voice test stopped")
-        val kokoroEngine = engine ?: KokoroOnnxEngine(store).also { engine = it }
+
+        val normalizedSample = SpeechOptions.pronounce(TextNormalizer.normalizeForKokoro(rawSample), SpeechOptions.rules(reactApplicationContext))
+        val plan = SentenceProsodyPlanner.planSentence(
+          text = normalizedSample,
+          baseVoiceId = requestedVoice.id,
+          baseExpression = requestedExpr.id,
+          multiVoiceEnabled = false,
+        )
+
+        val threads = threadsForMode(currentMode())
+        val kokoroEngine = (engine ?: KokoroOnnxEngine(store, threads).also { engine = it }).apply {
+          updateThreadCount(threads)
+        }
         val generated = kokoroEngine.generate(
-          text = sample,
-          voiceId = requestedVoice.id,
-          speed = 1.0f,
+          text = normalizedSample,
+          voiceId = plan.primaryVoiceId,
+          speed = plan.speedFactor,
+          blendVoiceId = plan.blendVoiceId,
+          blendWeight = plan.blendWeight,
+          expression = plan.expression,
           isCancelled = cancelled::get,
         ) { progress, progressMessage -> emit("generating", progress, progressMessage, "kokoro") }
         if (cancelled.get()) throw InterruptedException("Voice test stopped")
+
+        val processedSamples = AudioPostProcessor.process(
+          rawSamples = generated.samples,
+          sampleRate = KokoroOnnxEngine.SAMPLE_RATE,
+          leadPauseMs = 0,
+          tailPauseMs = 120,
+          gainMultiplier = plan.gainMultiplier,
+        )
+
         val output = File(reactApplicationContext.cacheDir, "generated/test-${UUID.randomUUID()}.wav")
-        WavAudio.writeMonoPcm16(output, generated.samples)
-        val durationMs = generated.samples.size * 1_000L / 24_000L
+        WavAudio.writeMonoPcm16(output, processedSamples)
+        val durationMs = processedSamples.size * 1_000L / 24_000L
         val realtimeFactor = if (durationMs > 0L) generated.generationMillis.toDouble() / durationMs else 0.0
         startPlayback(output) { emit("ready", 1.0, "Kokoro voice test finished", "kokoro") }
         playbackStarted = true
@@ -212,7 +317,7 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
             durationMs,
             generated.generationMillis,
             null,
-            "Synthesized with Kokoro-82M on-device (${requestedVoice.name})",
+            "Synthesized with Kokoro-82M (${requestedVoice.name} · ${requestedExpr.name})",
             realtimeFactor,
           ),
         )
@@ -400,48 +505,49 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
     sentenceIndex: Double,
     voiceId: String?,
     expression: String?,
+    multiVoice: Boolean?,
     promise: Promise,
   ) {
     stopPlayback()
     executor.execute {
       try {
-        if (!store.isInstalled()) {
+        if (!store.isInstalled() && SpeechOptions.cloud(reactApplicationContext, bookId) == null) {
           promise.reject("MODEL_NOT_INSTALLED", "Kokoro-82M voice model is not installed. Please download it in Model Setup.")
           return@execute
         }
 
-        val selectedVoice = VoiceCatalog.findVoice(voiceId)
-        val selectedExpr = VoiceCatalog.findExpression(expression)
+        val defaults = NarrationPlaybackService.getLatestSnapshot(reactApplicationContext)
+        val selectedVoice = VoiceCatalog.findVoice(voiceId?.takeIf { it.isNotBlank() } ?: defaults.voiceId)
+        val selectedExpr = VoiceCatalog.findExpression(expression?.takeIf { it.isNotBlank() } ?: defaults.expression)
         val sIndex = sentenceIndex.toInt()
+        val useMultiVoice = multiVoice ?: defaults.multiVoice
 
         val db = LibraryDatabase.get(reactApplicationContext)
-        val sentences = db.libraryDao().chapterSentences(chapterId)
+        val dao = db.libraryDao()
+        val sentences = dao.chapterSentences(chapterId)
         if (sIndex < 0 || sIndex >= sentences.size) {
           promise.reject("INVALID_SENTENCE", "Sentence index $sIndex is out of bounds for chapter $chapterId")
           return@execute
         }
 
-        val sentence = sentences[sIndex]
-        val normalized = if (sentence.normalizedText.isNotBlank()) {
-          TextNormalizer.normalize(sentence.normalizedText)
-        } else {
-          TextNormalizer.normalize(sentence.text)
-        }
+        val blockKindMap = NarrationSynthesizer.buildBlockKindMap(dao.chapterBlocks(chapterId))
 
-        val cacheKey = cacheStore.computeCacheKey(
-          normalizedText = normalized,
-          modelPackId = "kokoro-82m",
-          modelVersion = ModelPackCatalog.PACK_VERSION,
-          voiceId = selectedVoice.id,
-          expression = selectedExpr.id,
+        val existingFile = NarrationSynthesizer.findValidCachedTarget(
+          cacheStore = cacheStore,
+          bookId = bookId,
+          chapterId = chapterId,
+          sentences = sentences,
+          blockKindMap = blockKindMap,
+          sentenceIndex = sIndex,
+          baseVoiceId = selectedVoice.id,
+          baseExpression = selectedExpr.id,
+          multiVoiceEnabled = useMultiVoice,
         )
-
-        val cachedFile = cacheStore.segmentFile(bookId, selectedVoice.id, chapterId, sIndex, cacheKey)
-        if (cacheStore.isValidWav(cachedFile)) {
-          val durationMs = cacheStore.wavDurationMs(cachedFile)
-          startPlayback(cachedFile) { }
+        if (existingFile != null) {
+          val durationMs = cacheStore.wavDurationMs(existingFile)
+          startPlayback(existingFile) { }
           val map = Arguments.createMap().apply {
-            putString("audioPath", cachedFile.absolutePath)
+            putString("audioPath", existingFile.absolutePath)
             putDouble("durationMs", durationMs.toDouble())
             putBoolean("isCached", true)
             putString("engine", selectedVoice.engine)
@@ -450,18 +556,23 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
           return@execute
         }
 
-        val targetFile = cachedFile
-        targetFile.parentFile?.mkdirs()
-
-        val kokoroEngine = engine ?: KokoroOnnxEngine(store).also { engine = it }
-        val generated = kokoroEngine.generate(
-          text = normalized,
-          voiceId = selectedVoice.id,
-          speed = 1.0f,
+        val threads = threadsForMode(currentMode())
+        val kokoroEngine = (engine ?: KokoroOnnxEngine(store, threads).also { engine = it }).apply {
+          updateThreadCount(threads)
+        }
+        val targetFile = NarrationSynthesizer.synthesizeSentenceToCache(
+          engine = kokoroEngine,
+          cacheStore = cacheStore,
+          bookId = bookId,
+          chapterId = chapterId,
+          sentences = sentences,
+          blockKindMap = blockKindMap,
+          sentenceIndex = sIndex,
+          baseVoiceId = selectedVoice.id,
+          baseExpression = selectedExpr.id,
+          multiVoiceEnabled = useMultiVoice,
           isCancelled = cancelled::get,
-          onProgress = { _, _ -> },
-        )
-        WavAudio.writeMonoPcm16(targetFile, generated.samples)
+        ) ?: throw IllegalStateException("Audio generation could not be completed for sentence ${sIndex + 1}.")
 
         val durationMs = cacheStore.wavDurationMs(targetFile)
         startPlayback(targetFile) { }
@@ -484,15 +595,18 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
     chapterId: String,
     voiceId: String?,
     expression: String?,
+    multiVoice: Boolean?,
     promise: Promise,
   ) {
     try {
+      val defaults = NarrationPlaybackService.getLatestSnapshot(reactApplicationContext)
       val tag = "prepare-chapter-$bookId-$chapterId"
       val inputData = Data.Builder()
         .putString("bookId", bookId)
         .putString("chapterId", chapterId)
-        .putString("voiceId", voiceId ?: "af_heart")
-        .putString("expression", expression ?: "natural")
+        .putString("voiceId", voiceId?.takeIf { it.isNotBlank() } ?: defaults.voiceId)
+        .putString("expression", expression?.takeIf { it.isNotBlank() } ?: defaults.expression)
+        .putBoolean("multiVoice", multiVoice ?: defaults.multiVoice)
         .build()
 
       val workRequest = OneTimeWorkRequestBuilder<ChapterNarrationWorker>()
@@ -641,9 +755,18 @@ class NarrationEngineModule(reactContext: ReactApplicationContext) : ReactContex
   }
 
   private fun currentMode(): PerformanceMode {
-    val value = reactApplicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-      .getString(PREF_MODE, "balanced") ?: "balanced"
-    return PerformanceMode.from(value)
+    return readPerformanceMode(reactApplicationContext)
+  }
+
+  private fun emitStatusUpdate() {
+    if (listenerCount <= 0 || !reactApplicationContext.hasActiveReactInstance()) return
+    val event = statusMap().apply {
+      putDouble("progress", if (running.get()) 0.5 else 0.0)
+      putString("engine", if (store.isInstalled()) "kokoro" else "none")
+    }
+    reactApplicationContext
+      .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+      .emit(EVENT_NAME, event)
   }
 
   private fun statusMap(): WritableMap {

@@ -14,12 +14,16 @@ export type Book = {
   genre?: string;
   progress: number;
   remaining: string;
+  estimatedMinutes?: number;
   cover: {
     background: string;
     accent: string;
     mark: string;
     imageUri?: string;
   };
+  hasRecordedNarration?: boolean;
+  recordedChapterIds?: string[];
+  preferOriginal?: boolean;
   format?: BookFormat;
   mimeType?: string;
   sourceFileName?: string;
@@ -87,4 +91,29 @@ export type ImportedBook = Book & {
   sourceSizeBytes: number;
   importState: BookImportState;
   duplicate: boolean;
+};
+
+export type IntroSectionInfo = {
+  chapterId: string;
+  chapterOrdinal: number;
+  title: string;
+  kind: 'front_matter' | 'written_intro';
+  wordCount: number;
+};
+
+export type BookIntroPlan = {
+  bookId: string;
+  hasIntro: boolean;
+  storyStartChapterIndex: number;
+  storyStartChapterId: string;
+  storyStartChapterTitle: string;
+  storyStartSentenceIndex: number;
+  skippedFrontMatterTitles: string[];
+  writtenIntroTitles: string[];
+  hasWrittenIntro: boolean;
+  shortIntroText: string;
+  estimatedDurationSec: number;
+  sourceWordCount: number;
+  shortWordCount: number;
+  introSections: IntroSectionInfo[];
 };

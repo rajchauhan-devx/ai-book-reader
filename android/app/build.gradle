@@ -82,13 +82,24 @@ android {
         applicationId "com.aireader"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0.0-beta"
+        versionCode 2
+        versionName "1.0.1-beta"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         javaCompileOptions {
             annotationProcessorOptions {
                 arguments += ["room.schemaLocation": "$projectDir/schemas"]
             }
+        }
+        externalNativeBuild {
+            cmake {
+                // Keep object paths short on Windows to avoid Ninja 260-char MAX_PATH errors in Release builds.
+                arguments "-DCMAKE_OBJECT_PATH_MAX=80"
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            buildStagingDirectory file("${rootDir}/../.cxx")
         }
     }
     signingConfigs {

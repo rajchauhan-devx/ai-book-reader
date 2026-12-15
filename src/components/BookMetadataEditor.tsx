@@ -120,7 +120,7 @@ export function BookMetadataEditor({ book }: { book: Book }) {
                   <Text
                     style={[
                       styles.genreChipText,
-                      { color: active ? colors.white : colors.ink },
+                      { color: active ? colors.onBrand : colors.ink },
                     ]}
                   >
                     {g}
@@ -215,7 +215,7 @@ export function BookMetadataEditor({ book }: { book: Book }) {
                 ]}
               >
                 <Text
-                  style={{ color: value === -1 ? colors.ink : colors.white }}
+                  style={{ color: value === -1 ? colors.ink : colors.onBrand }}
                 >
                   {value === -1
                     ? 'Original'
@@ -273,7 +273,7 @@ export function BookMetadataEditor({ book }: { book: Book }) {
 const styles = StyleSheet.create({
   selectedCover: { borderWidth: 3 },
   unselectedCover: { borderWidth: 1 },
-  root: { gap: 10, marginTop: 20 },
+  root: { gap: 10 },
   label: typography.label,
   input: {
     ...typography.body,

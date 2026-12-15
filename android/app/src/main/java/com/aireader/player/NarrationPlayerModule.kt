@@ -10,6 +10,7 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import java.util.concurrent.Executors
 
 class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
@@ -18,6 +19,7 @@ class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContex
   }
 
   private var listenerCount = 0
+  private val timelineExecutor = Executors.newSingleThreadExecutor()
 
   init {
     NarrationPlaybackService.stateListener = { snapshot ->
@@ -40,28 +42,54 @@ class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContex
   @ReactMethod
   fun getPlayerState(promise: Promise) {
     try {
-      promise.resolve(snapshotToMap(NarrationPlaybackService.currentSnapshot))
+      promise.resolve(snapshotToMap(NarrationPlaybackService.getLatestSnapshot(reactApplicationContext)))
     } catch (e: Exception) {
       promise.reject("PLAYER_STATE_ERROR", e.message, e)
     }
   }
 
   @ReactMethod
+  fun setOriginalNarration(bookId: String, original: Boolean, promise: Promise) {
+    try {
+      com.aireader.library.RecordedNarration.preferences(reactApplicationContext).edit()
+        .putBoolean("original-$bookId", original).apply()
+      if (NarrationPlaybackService.isServiceActive) {
+        startService(Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
+          action = "SET_RECORDED_SOURCE"
+          putExtra(NarrationPlaybackService.EXTRA_BOOK_ID, bookId)
+          putExtra("original", original)
+        })
+      }
+      promise.resolve(true)
+    } catch (e: Exception) { promise.reject("CONFIG_ERROR", e.message, e) }
+  }
+
+  @ReactMethod
   fun setEngineConfig(
-    engineMode: String,
-    apiKey: String?,
-    edgeVoice: String?,
+    voiceId: String?,
+    expression: String?,
+    multiVoice: Boolean?,
     promise: Promise,
   ) {
     try {
-      NarrationPlaybackService.activeEngineMode = engineMode
+      NarrationPlaybackService.activeEngineMode = "kokoro"
+      val updatedSnapshot = NarrationPlaybackService.applyEngineConfigFromModule(
+        reactApplicationContext,
+        voiceId,
+        expression,
+        multiVoice,
+      )
 
       if (NarrationPlaybackService.isServiceActive) {
         val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
           action = NarrationPlaybackService.ACTION_SET_ENGINE_CONFIG
-          putExtra(NarrationPlaybackService.EXTRA_ENGINE_MODE, engineMode)
+          putExtra(NarrationPlaybackService.EXTRA_VOICE_ID, NarrationPlaybackService.defaultVoiceId)
+          putExtra(NarrationPlaybackService.EXTRA_EXPRESSION, NarrationPlaybackService.defaultExpression)
+          putExtra(NarrationPlaybackService.EXTRA_MULTI_VOICE, NarrationPlaybackService.defaultMultiVoice)
         }
         startService(intent)
+      } else {
+        emitState(updatedSnapshot)
       }
       promise.resolve(true)
     } catch (e: Exception) {
@@ -79,19 +107,129 @@ class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContex
     speed: Double?,
     pageSize: Double?,
     engineMode: String?,
+    multiVoice: Boolean?,
     promise: Promise,
   ) {
+    launchPlayback(
+      bookId = bookId,
+      chapterId = chapterId,
+      sentenceIndex = sentenceIndex.toInt(),
+      startPositionMs = -1L,
+      voiceId = voiceId,
+      expression = expression,
+      speed = speed,
+      pageSize = pageSize,
+      engineMode = engineMode,
+      multiVoice = multiVoice,
+      promise = promise,
+    )
+  }
+
+  @ReactMethod
+  fun playAtTime(
+    bookId: String,
+    chapterId: String,
+    positionMs: Double,
+    voiceId: String?,
+    expression: String?,
+    speed: Double?,
+    pageSize: Double?,
+    engineMode: String?,
+    multiVoice: Boolean?,
+    promise: Promise,
+  ) {
+    launchPlayback(
+      bookId = bookId,
+      chapterId = chapterId,
+      sentenceIndex = 0,
+      startPositionMs = positionMs.toLong().coerceAtLeast(0L),
+      voiceId = voiceId,
+      expression = expression,
+      speed = speed,
+      pageSize = pageSize,
+      engineMode = engineMode,
+      multiVoice = multiVoice,
+      promise = promise,
+    )
+  }
+
+  @ReactMethod
+  fun playShortIntro(
+    bookId: String,
+    targetChapterId: String?,
+    targetSentenceIndex: Double?,
+    voiceId: String?,
+    expression: String?,
+    speed: Double?,
+    pageSize: Double?,
+    multiVoice: Boolean?,
+    promise: Promise,
+  ) {
+    launchPlayback(
+      bookId = bookId,
+      chapterId = com.aireader.library.BookIntroAnalyzer.SHORT_INTRO_CHAPTER_ID,
+      sentenceIndex = 0,
+      startPositionMs = -1L,
+      voiceId = voiceId,
+      expression = expression,
+      speed = speed,
+      pageSize = pageSize,
+      engineMode = "kokoro",
+      multiVoice = multiVoice,
+      promise = promise,
+      targetChapterId = targetChapterId,
+      targetSentenceIndex = (targetSentenceIndex?.toInt() ?: 0).coerceAtLeast(0),
+    )
+  }
+
+  private fun launchPlayback(
+    bookId: String,
+    chapterId: String,
+    sentenceIndex: Int,
+    startPositionMs: Long,
+    voiceId: String?,
+    expression: String?,
+    speed: Double?,
+    pageSize: Double?,
+    engineMode: String?,
+    multiVoice: Boolean?,
+    promise: Promise,
+    targetChapterId: String? = null,
+    targetSentenceIndex: Int = 0,
+  ) {
     try {
+      NarrationPlaybackService.ensureDefaultsLoaded(reactApplicationContext)
+      val effectiveVoice = voiceId?.takeIf { it.isNotBlank() } ?: NarrationPlaybackService.defaultVoiceId
+      val effectiveExpr = expression?.takeIf { it.isNotBlank() } ?: NarrationPlaybackService.defaultExpression
+      val effectiveSpeed = (speed?.toFloat() ?: NarrationPlaybackService.defaultSpeed).coerceIn(0.75f, 2.0f)
+      val effectiveMulti = multiVoice ?: NarrationPlaybackService.defaultMultiVoice
       val effectiveEngine = engineMode ?: NarrationPlaybackService.activeEngineMode
+
+      NarrationPlaybackService.applyEngineConfigFromModule(
+        reactApplicationContext,
+        effectiveVoice,
+        effectiveExpr,
+        effectiveMulti,
+      )
+      NarrationPlaybackService.applySpeedFromModule(reactApplicationContext, effectiveSpeed)
+
       val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
         action = NarrationPlaybackService.ACTION_PLAY
         putExtra(NarrationPlaybackService.EXTRA_BOOK_ID, bookId)
         putExtra(NarrationPlaybackService.EXTRA_CHAPTER_ID, chapterId)
-        putExtra(NarrationPlaybackService.EXTRA_SENTENCE_INDEX, sentenceIndex.toInt())
-        putExtra(NarrationPlaybackService.EXTRA_VOICE_ID, voiceId ?: "af_bella")
-        putExtra(NarrationPlaybackService.EXTRA_EXPRESSION, expression ?: "natural")
-        putExtra(NarrationPlaybackService.EXTRA_SPEED, (speed ?: 1.0).toFloat())
+        putExtra(NarrationPlaybackService.EXTRA_SENTENCE_INDEX, sentenceIndex)
+        if (!targetChapterId.isNullOrBlank()) {
+          putExtra(NarrationPlaybackService.EXTRA_TARGET_CHAPTER_ID, targetChapterId)
+          putExtra(NarrationPlaybackService.EXTRA_TARGET_SENTENCE_INDEX, targetSentenceIndex)
+        }
+        if (startPositionMs >= 0L) {
+          putExtra(NarrationPlaybackService.EXTRA_POSITION_MS, startPositionMs)
+        }
+        putExtra(NarrationPlaybackService.EXTRA_VOICE_ID, NarrationPlaybackService.defaultVoiceId)
+        putExtra(NarrationPlaybackService.EXTRA_EXPRESSION, NarrationPlaybackService.defaultExpression)
+        putExtra(NarrationPlaybackService.EXTRA_SPEED, NarrationPlaybackService.defaultSpeed)
         putExtra(NarrationPlaybackService.EXTRA_ENGINE_MODE, effectiveEngine)
+        putExtra(NarrationPlaybackService.EXTRA_MULTI_VOICE, NarrationPlaybackService.defaultMultiVoice)
         if (pageSize != null && pageSize > 0) {
           putExtra(NarrationPlaybackService.EXTRA_PAGE_SIZE, pageSize.toInt())
         }
@@ -157,6 +295,32 @@ class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContex
   }
 
   @ReactMethod
+  fun nextSentence(promise: Promise) {
+    try {
+      val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
+        action = NarrationPlaybackService.ACTION_NEXT_SENTENCE
+      }
+      startService(intent)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("SEEK_ERROR", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun prevSentence(promise: Promise) {
+    try {
+      val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
+        action = NarrationPlaybackService.ACTION_PREV_SENTENCE
+      }
+      startService(intent)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("SEEK_ERROR", e.message, e)
+    }
+  }
+
+  @ReactMethod
   fun skipTime(deltaMs: Double, promise: Promise) {
     try {
       val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
@@ -171,13 +335,69 @@ class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContex
   }
 
   @ReactMethod
-  fun setSpeed(speed: Double, promise: Promise) {
+  fun seekTime(positionMs: Double, promise: Promise) {
     try {
       val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
-        action = NarrationPlaybackService.ACTION_SET_SPEED
-        putExtra(NarrationPlaybackService.EXTRA_SPEED, speed.toFloat())
+        action = NarrationPlaybackService.ACTION_SEEK_TIME
+        putExtra(NarrationPlaybackService.EXTRA_POSITION_MS, positionMs.toLong().coerceAtLeast(0L))
       }
       startService(intent)
+      promise.resolve(true)
+    } catch (e: Exception) {
+      promise.reject("SEEK_TIME_ERROR", e.message, e)
+    }
+  }
+
+  @ReactMethod
+  fun getChapterTimeline(
+    bookId: String,
+    chapterId: String,
+    voiceId: String?,
+    expression: String?,
+    multiVoice: Boolean?,
+    promise: Promise,
+  ) {
+    timelineExecutor.execute {
+      try {
+        val info = NarrationPlaybackService.computeChapterTimelineInfo(
+          context = reactApplicationContext,
+          bookId = bookId,
+          chapterId = chapterId,
+          voiceId = voiceId,
+          expression = expression,
+          multiVoice = multiVoice,
+        )
+        val segs = Arguments.createArray()
+        for (dur in info.segmentDurationsMs) {
+          segs.pushDouble(dur.toDouble())
+        }
+        val map = Arguments.createMap().apply {
+          putDouble("durationMs", info.durationMs.toDouble())
+          putArray("segmentDurationsMs", segs)
+        }
+        promise.resolve(map)
+      } catch (e: Exception) {
+        promise.reject("TIMELINE_ERROR", e.message, e)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setSpeed(speed: Double, promise: Promise) {
+    try {
+      val updatedSnapshot = NarrationPlaybackService.applySpeedFromModule(
+        reactApplicationContext,
+        speed.toFloat(),
+      )
+      if (NarrationPlaybackService.isServiceActive) {
+        val intent = Intent(reactApplicationContext, NarrationPlaybackService::class.java).apply {
+          action = NarrationPlaybackService.ACTION_SET_SPEED
+          putExtra(NarrationPlaybackService.EXTRA_SPEED, updatedSnapshot.speed)
+        }
+        startService(intent)
+      } else {
+        emitState(updatedSnapshot)
+      }
       promise.resolve(true)
     } catch (e: Exception) {
       promise.reject("SPEED_ERROR", e.message, e)
@@ -280,7 +500,11 @@ class NarrationPlayerModule(reactContext: ReactApplicationContext) : ReactContex
       putString("errorMessage", snapshot.errorMessage)
       putString("engineMode", snapshot.engineMode)
       putString("voiceId", snapshot.voiceId)
+      putString("expression", snapshot.expression)
+      putBoolean("multiVoice", snapshot.multiVoice)
       putBoolean("isModelLoaded", snapshot.isModelLoaded)
+      putBoolean("isShortIntro", snapshot.isShortIntro)
+      putString("shortIntroTargetChapterId", snapshot.shortIntroTargetChapterId)
     }
   }
 }

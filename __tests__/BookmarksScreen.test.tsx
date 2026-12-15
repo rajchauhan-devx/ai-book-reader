@@ -1,5 +1,5 @@
 import React from 'react';
-import { Share } from 'react-native';
+import { Share, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { BookmarksScreen } from '../src/screens/BookmarksScreen';
 import { annotationsService, type BookAnnotation } from '../src/services/annotations';
@@ -16,6 +16,10 @@ jest.mock('../src/theme/ThemeProvider', () => ({
     isDark: false,
     preference: 'system',
   }),
+}));
+
+jest.mock('../src/state/LibraryProvider', () => ({
+  useLibrary: () => ({ books: [] }),
 }));
 
 jest.mock('../src/components/Screen', () => ({
@@ -82,7 +86,7 @@ describe('BookmarksScreen', () => {
     });
 
     expect(annotationsService.list).toHaveBeenCalled();
-    const str = JSON.stringify(tree.toJSON());
+    const str = tree.root.findAllByType(Text).map(node => String(node.props.children)).join(' ');
     expect(str).toContain('The Great Gatsby');
     expect(str).toContain('Reserving judgments is a matter of infinite hope.');
   });

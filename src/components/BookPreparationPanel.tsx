@@ -1,20 +1,15 @@
 import React, { useState } from 'react';
 import { Alert, StyleSheet, Text, View } from 'react-native';
-import { BookOpen, FileText, Headphones, X } from 'lucide-react-native';
-import { useNavigation } from '@react-navigation/native';
-import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { FileText, X } from 'lucide-react-native';
 import { AppButton } from './AppButton';
 import { useLibrary } from '../state/LibraryProvider';
 import { useAppTheme } from '../theme/ThemeProvider';
 import { radius, spacing, typography } from '../theme/tokens';
 import type { Book } from '../types/library';
-import type { RootStackParamList } from '../types/navigation';
 
 export function BookPreparationPanel({ book }: { book: Book }) {
   const { colors } = useAppTheme();
   const { prepareBook, cancelPreparation, reprocessBook } = useLibrary();
-  const navigation =
-    useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ready = !!book.parserVersion;
@@ -96,31 +91,6 @@ export function BookPreparationPanel({ book }: { book: Book }) {
               {error ?? book.failureMessage}
             </Text>
           ) : null}
-        </View>
-      ) : null}
-
-      {ready ? (
-        <View style={styles.actionGroup}>
-          <AppButton
-            label="Listen (Audiobook)"
-            icon={Headphones}
-            fullWidth
-            onPress={() =>
-              navigation.navigate('Reader', {
-                bookId: book.id,
-                mode: 'audiobook',
-              })
-            }
-          />
-          <AppButton
-            label="Read Book"
-            icon={BookOpen}
-            variant="secondary"
-            fullWidth
-            onPress={() =>
-              navigation.navigate('Reader', { bookId: book.id, mode: 'read' })
-            }
-          />
         </View>
       ) : null}
 

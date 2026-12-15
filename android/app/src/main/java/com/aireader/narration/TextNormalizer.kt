@@ -15,26 +15,26 @@ object TextNormalizer {
     "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"
   )
 
-  private val ORDINALS = mapOf(
-    "1st" to "first",
-    "2nd" to "second",
-    "3rd" to "third",
-    "4th" to "fourth",
-    "5th" to "fifth",
-    "6th" to "sixth",
-    "7th" to "seventh",
-    "8th" to "eighth",
-    "9th" to "ninth",
-    "10th" to "tenth",
-    "11th" to "eleventh",
-    "12th" to "twelfth",
-    "13th" to "thirteenth",
-    "20th" to "twentieth",
-    "21st" to "twenty-first",
-    "22nd" to "twenty-second",
-    "30th" to "thirtieth",
-    "50th" to "fiftieth",
-    "100th" to "hundredth"
+  private val ORDINAL_ONES = arrayOf(
+    "", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+    "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth",
+    "seventeenth", "eighteenth", "nineteenth"
+  )
+
+  private val ORDINAL_TENS = arrayOf(
+    "", "", "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth", "eightieth", "ninetieth"
+  )
+
+  private val ROMAN_VALUES = mapOf(
+    "I" to 1, "II" to 2, "III" to 3, "IV" to 4, "V" to 5,
+    "VI" to 6, "VII" to 7, "VIII" to 8, "IX" to 9, "X" to 10,
+    "XI" to 11, "XII" to 12, "XIII" to 13, "XIV" to 14, "XV" to 15,
+    "XVI" to 16, "XVII" to 17, "XVIII" to 18, "XIX" to 19, "XX" to 20
+  )
+
+  private val MONARCH_NAMES = setOf(
+    "king", "queen", "henry", "edward", "george", "richard",
+    "louis", "charles", "james", "william", "elizabeth", "pope", "john", "paul"
   )
 
   private val ABBREVIATIONS = listOf(
@@ -43,6 +43,7 @@ object TextNormalizer {
     Pattern.compile("\\bMs\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "Miss",
     Pattern.compile("\\bDr\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "Doctor",
     Pattern.compile("\\bProf\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "Professor",
+    Pattern.compile("\\b([A-Z][a-z]{2,})\\s+St\\.(?=[,.;!?]|\\s+(?:Then|And|But|He|She|We|It|The|$))") to "$1 Street",
     Pattern.compile("\\bSt\\.(?=\\s+[A-Z])") to "Saint",
     Pattern.compile("\\bCapt\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "Captain",
     Pattern.compile("\\bCol\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "Colonel",
@@ -73,6 +74,12 @@ object TextNormalizer {
     Pattern.compile("\\betc\\.", Pattern.CASE_INSENSITIVE) to "etcetera.",
     Pattern.compile("\\be\\.g\\.,?\\s*", Pattern.CASE_INSENSITIVE) to "for example, ",
     Pattern.compile("\\bi\\.e\\.,?\\s*", Pattern.CASE_INSENSITIVE) to "that is, ",
+    Pattern.compile("\\bU\\.S\\.A\\.", Pattern.CASE_INSENSITIVE) to "U S A",
+    Pattern.compile("\\bU\\.S\\.", Pattern.CASE_INSENSITIVE) to "U S",
+    Pattern.compile("\\bU\\.K\\.", Pattern.CASE_INSENSITIVE) to "U K",
+    Pattern.compile("\\bPh\\.D\\.", Pattern.CASE_INSENSITIVE) to "P H D",
+    Pattern.compile("\\ba\\.m\\.", Pattern.CASE_INSENSITIVE) to "A M",
+    Pattern.compile("\\bp\\.m\\.", Pattern.CASE_INSENSITIVE) to "P M",
     Pattern.compile("\\bapprox\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "approximately",
     Pattern.compile("\\bdept\\.(?=\\s|$)", Pattern.CASE_INSENSITIVE) to "department"
   )
@@ -86,7 +93,7 @@ object TextNormalizer {
   )
 
   private val UNSPACED_TITLES_PATTERN = Pattern.compile(
-    """\b(Mr|Mrs|Ms|Miss|Dr|Prof|Capt|Col|Gen|Lt|Lieut|Sgt|Maj|Cmdr|Adm|Gov|Sen|Rep|Rev|Fr|Sr|Jr|St|vs|etc|approx|vol|chap|ch|sec|pp|p|no)\.([A-Za-z])""",
+    """\b(Mr|Mrs|Ms|Miss|Dr|Prof|Capt|Col|Gen|Lt|Lieut|Sgt|Maj|Cmdr|Adm|Gov|Sen|Rep|Rev|Fr|Sr|Jr|St|vs|etc|approx|vol|chap|ch|sec|pp|no)\.([A-Za-z])""",
     Pattern.CASE_INSENSITIVE
   )
 
@@ -137,7 +144,8 @@ object TextNormalizer {
       curr.endsWith(".”") || curr.endsWith("!”") || curr.endsWith("?”") ||
       curr.endsWith(".\"") || curr.endsWith("!\"") || curr.endsWith("?\"") ||
       curr.endsWith(".’") || curr.endsWith("!’") || curr.endsWith("?’") ||
-      curr.endsWith(".»") || curr.endsWith("!»") || curr.endsWith("?»")
+      curr.endsWith(".»") || curr.endsWith("!»") || curr.endsWith("?»") ||
+      curr.endsWith("…") || curr.endsWith("…”") || curr.endsWith("…\"")
     if (!endsWithTerminal) return true
 
     val firstNextChar = next.first()
@@ -229,6 +237,27 @@ object TextNormalizer {
     return sb.toString().trim()
   }
 
+  fun ordinalToWords(number: Int): String? {
+    if (number <= 0 || number >= 1000) return null
+    if (number < 20) return ORDINAL_ONES[number]
+    if (number < 100) {
+      val tensDigit = number / 10
+      val onesDigit = number % 10
+      return if (onesDigit == 0) {
+        ORDINAL_TENS[tensDigit]
+      } else {
+        "${TENS[tensDigit]}-${ORDINAL_ONES[onesDigit]}"
+      }
+    }
+    val hundreds = number / 100
+    val rem = number % 100
+    return if (rem == 0) {
+      "${ONES[hundreds]} hundredth"
+    } else {
+      "${ONES[hundreds]} hundred ${ordinalToWords(rem)}"
+    }
+  }
+
   private fun yearToWords(year: Int): String {
     if (year in 2000..2009) {
       val suffix = if (year == 2000) "" else " ${ONES[year - 2000]}"
@@ -242,10 +271,35 @@ object TextNormalizer {
     return "$centuryWord ${integerToWords(decade.toLong())}"
   }
 
-  fun normalize(rawText: String?): String {
+  private fun decimalToWords(numStr: String): String {
+    val parts = numStr.split(".")
+    if (parts.size != 2) return numStr
+    val whole = parts[0].toLongOrNull() ?: return numStr
+    val dec = parts[1]
+    val decWords = dec.map { d ->
+      val idx = d.digitToIntOrNull() ?: 0
+      if (idx == 0) "zero" else ONES[idx]
+    }.joinToString(" ")
+    return "${integerToWords(whole)} point $decWords"
+  }
+
+  /**
+   * Standard narration normalization (keeps backward-compatible comma replacement for legacy tests).
+   */
+  fun normalize(rawText: String?): String = normalizeInternal(rawText, preserveProsody = false)
+
+  /**
+   * Expressive normalization tuned specifically for Kokoro-82M neural synthesis.
+   * Preserves em-dash ('—'), ellipsis ('…'), dialogue quotes, and nuanced punctuation
+   * that Kokoro-82M natively models for natural breath pauses and narrative cadence.
+   */
+  fun normalizeForKokoro(rawText: String?): String = normalizeInternal(rawText, preserveProsody = true)
+
+  private fun normalizeInternal(rawText: String?, preserveProsody: Boolean): String {
     if (rawText.isNullOrBlank()) return ""
     var text = fixUnspacedTitles(rawText.trim())
 
+    // Normalize whitespace/dashes before expansion
     for ((pattern, replacement) in ABBREVIATIONS) {
       text = pattern.matcher(text).replaceAll(replacement)
     }
@@ -255,12 +309,58 @@ object TextNormalizer {
       .replace("+", " plus ")
       .replace("=", " equals ")
 
-    // Pauses
-    text = text.replace(Regex("[\\u2014\\u2013]|--+"), ", ")
-    text = text.replace(Regex("\\.{3,}|\\u2026"), ", ")
+    // Clock times before generic numbers: "7:30 p.m." or "12:05" -> "seven thirty P M"
+    text = text.replace(Regex("\\b([01]?\\d|2[0-3]):([0-5]\\d)(?:\\s*(a\\.m\\.|p\\.m\\.|am|pm|A M|P M))?(?=\\s|[,.;:!?]|$)", RegexOption.IGNORE_CASE)) { match ->
+      val hour = match.groupValues[1].toIntOrNull() ?: return@replace match.value
+      val min = match.groupValues[2].toIntOrNull() ?: return@replace match.value
+      val suffixRaw = match.groupValues[3].replace(".", "").replace(" ", "").uppercase(Locale.ROOT)
+      val hourWord = integerToWords(hour.toLong())
+      val minWord = when {
+        min == 0 -> if (suffixRaw.isEmpty()) "o'clock" else ""
+        min < 10 -> "oh-${ONES[min]}"
+        else -> integerToWords(min.toLong())
+      }
+      val suffix = when (suffixRaw) {
+        "AM" -> "A M"
+        "PM" -> "P M"
+        else -> ""
+      }
+      listOf(hourWord, minWord, suffix).filter { it.isNotEmpty() }.joinToString(" ")
+    }
 
-    // Strip markdown chars
-    text = text.replace(Regex("[*_~`#\\[\\]]"), " ")
+    // Structural & Monarch Roman Numerals: "Chapter IV" -> "Chapter four", "Henry VIII" -> "Henry the eighth"
+    text = text.replace(Regex("\\b(Chapter|Part|Book|Volume|Act|Scene|Section|World War|King|Queen|Henry|Edward|George|Richard|Louis|Charles|James|William|Elizabeth|Pope|John|Paul)\\s+(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)\\b", RegexOption.IGNORE_CASE)) { match ->
+      val prefix = match.groupValues[1]
+      val roman = match.groupValues[2].uppercase(Locale.ROOT)
+      val value = ROMAN_VALUES[roman] ?: return@replace match.value
+      if (prefix.lowercase(Locale.ROOT) in MONARCH_NAMES) {
+        "$prefix the ${ordinalToWords(value) ?: integerToWords(value.toLong())}"
+      } else {
+        "$prefix ${integerToWords(value.toLong())}"
+      }
+    }
+
+    // Remove thousands grouping commas inside numbers (e.g. "$1,250" -> "$1250", "10,000" -> "10000")
+    text = text.replace(Regex("(?<=\\d),(?=\\d{3}\\b)"), "")
+
+    // Pauses
+    if (preserveProsody) {
+      text = text.replace(Regex("\\s*(?:[\\u2014\\u2013]|--+)\\s*"), " — ")
+      text = text.replace(Regex("\\.{3,}|\\u2026"), "…")
+    } else {
+      text = text.replace(Regex("[\\u2014\\u2013]|--+"), ", ")
+      text = text.replace(Regex("\\.{3,}|\\u2026"), ", ")
+    }
+
+    // Strip markdown chars cleanly without breaking spacing around emphasized words
+    text = text.replace(Regex("[*_~`#\\[\\]]"), "")
+
+    // Numeric ranges: "10-15" -> "ten to fifteen"
+    text = text.replace(Regex("\\b(\\d{1,4})\\s*-\\s*(\\d{1,4})\\b")) { match ->
+      val a = match.groupValues[1].toLongOrNull() ?: return@replace match.value
+      val b = match.groupValues[2].toLongOrNull() ?: return@replace match.value
+      "${integerToWords(a)} to ${integerToWords(b)}"
+    }
 
     // Currencies
     text = text.replace(Regex("\\$([0-9]+(?:\\.[0-9]{1,2})?)")) { match ->
@@ -274,29 +374,62 @@ object TextNormalizer {
         val dWords = integerToWords(parts[0].toLongOrNull() ?: 0L)
         val cents = parts[1].padEnd(2, '0').toIntOrNull() ?: 0
         val cWords = integerToWords(cents.toLong())
-        "$dWords dollars and $cWords cents"
+        "$dWords dollar${if (parts[0] == "1") "" else "s"} and $cWords cent${if (cents == 1) "" else "s"}"
       }
     }
 
     text = text.replace(Regex("£([0-9]+(?:\\.[0-9]{1,2})?)")) { match ->
-      val num = match.groupValues[1].toLongOrNull() ?: return@replace match.value
-      "${integerToWords(num)} pound${if (num == 1L) "" else "s"}"
+      val numStr = match.groupValues[1]
+      if (!numStr.contains(".")) {
+        val num = numStr.toLongOrNull() ?: return@replace match.value
+        "${integerToWords(num)} pound${if (num == 1L) "" else "s"}"
+      } else {
+        val parts = numStr.split(".")
+        val pWords = integerToWords(parts[0].toLongOrNull() ?: 0L)
+        val pence = parts[1].padEnd(2, '0').toIntOrNull() ?: 0
+        "$pWords pound${if (parts[0] == "1") "" else "s"} and ${integerToWords(pence.toLong())} pence"
+      }
     }
 
     text = text.replace(Regex("€([0-9]+(?:\\.[0-9]{1,2})?)")) { match ->
-      val num = match.groupValues[1].toLongOrNull() ?: return@replace match.value
+      val numStr = match.groupValues[1]
+      val num = numStr.split(".")[0].toLongOrNull() ?: return@replace match.value
       "${integerToWords(num)} euro${if (num == 1L) "" else "s"}"
     }
 
-    // Percentages
+    // Percentages (handles both "50%" and "50.5%")
     text = text.replace(Regex("([0-9]+(?:\\.[0-9]+)?)\\s*%")) { match ->
-      val num = match.groupValues[1].toLongOrNull()
-      if (num != null) "${integerToWords(num)} percent" else match.value
+      val raw = match.groupValues[1]
+      if (raw.contains(".")) {
+        "${decimalToWords(raw)} percent"
+      } else {
+        val num = raw.toLongOrNull()
+        if (num != null) "${integerToWords(num)} percent" else match.value
+      }
     }
 
-    // Ordinals
-    text = text.replace(Regex("\\b([0-9]+(?:st|nd|rd|th))\\b", RegexOption.IGNORE_CASE)) { match ->
-      ORDINALS[match.value.lowercase(Locale.ROOT)] ?: match.value
+    // Ordinals (1st through 999th)
+    text = text.replace(Regex("\\b([0-9]{1,3})(?:st|nd|rd|th)\\b", RegexOption.IGNORE_CASE)) { match ->
+      val num = match.groupValues[1].toIntOrNull() ?: return@replace match.value
+      ordinalToWords(num) ?: match.value
+    }
+
+    // Decade years: 1980s, 1990's -> "nineteen eighties"
+    text = text.replace(Regex("\\b(1[89])([2-9]0)'?s\\b")) { match ->
+      val century = match.groupValues[1].toInt()
+      val decade = match.groupValues[2].toInt()
+      val decadePlural = when (decade) {
+        20 -> "twenties"
+        30 -> "thirties"
+        40 -> "forties"
+        50 -> "fifties"
+        60 -> "sixties"
+        70 -> "seventies"
+        80 -> "eighties"
+        90 -> "nineties"
+        else -> integerToWords(decade.toLong())
+      }
+      "${integerToWords(century.toLong())} $decadePlural"
     }
 
     // 4-digit years (1000-2099)
@@ -306,11 +439,14 @@ object TextNormalizer {
     }
 
     // Decimals
-    text = text.replace(Regex("\\b([0-9]+)\\.([0-9]+)\\b")) { match ->
-      val whole = match.groupValues[1].toLongOrNull() ?: return@replace match.value
-      val dec = match.groupValues[2]
-      val decWords = dec.map { d -> ONES[d.toString().toIntOrNull() ?: 0] }.joinToString(" ")
-      "${integerToWords(whole)} point $decWords"
+    text = text.replace(Regex("\\b([0-9]+\\.[0-9]+)\\b")) { match ->
+      decimalToWords(match.groupValues[1])
+    }
+
+    // Standalone negative integers: "-5" -> "negative five"
+    text = text.replace(Regex("(?<=^|\\s)-([0-9]{1,9})\\b")) { match ->
+      val num = match.groupValues[1].toLongOrNull()
+      if (num != null) "negative ${integerToWords(num)}" else match.value
     }
 
     // Integers up to 9 digits
@@ -321,12 +457,22 @@ object TextNormalizer {
 
     text = fixLigatureSplits(text)
 
+    // Restore clean punctuation spacing after de-ligaturing (preserving '—' spaces when prosody-aware)
     return text.replace(Regex("[ \\t]+"), " ").trim()
   }
 
   fun fixLigatureSplits(rawText: String?): String {
     if (rawText.isNullOrBlank()) return ""
-    var text = fixUnspacedTitles(rawText)
+    // Expand Unicode typographic ligatures before space/title cleanup
+    val expandedLigatures = rawText
+      .replace("\uFB00", "ff")
+      .replace("\uFB01", "fi")
+      .replace("\uFB02", "fl")
+      .replace("\uFB03", "ffi")
+      .replace("\uFB04", "ffl")
+      .replace("\uFB05", "ft")
+      .replace("\uFB06", "st")
+    var text = fixUnspacedTitles(expandedLigatures)
 
     // Strip soft hyphens and invisible zero-width markers
     text = text.replace("\u00AD", "")
@@ -464,11 +610,11 @@ object TextNormalizer {
     text = text.replace(Regex("\\bfl oor(s)?\\b", RegexOption.IGNORE_CASE)) { "floor${it.groupValues[1]}" }
 
     // Clean dangling spaces before punctuation (e.g. "word ," -> "word,")
-    text = text.replace(Regex("\\s+([,.!?;:])")) { it.groupValues[1] }
+    text = text.replace(Regex("\\s+([,.!?;:…])")) { it.groupValues[1] }
 
     // Clean spaces inside quotation marks: “ word ” -> “word”
-    text = text.replace(Regex("([“\"‘])\\s+"), "$1")
-    text = text.replace(Regex("\\s+([”\"’])"), "$1")
+    text = text.replace(Regex("([“‘])\\s+"), "$1")
+    text = text.replace(Regex("\\s+([”’])"), "$1")
 
     // Collapse multiple consecutive spaces
     text = text.replace(Regex("[ \\t]+"), " ")

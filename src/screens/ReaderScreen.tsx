@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  NativeModules,
+  AppState,
   Alert,
   FlatList,
   Modal,
@@ -13,7 +15,6 @@ import {
 } from 'react-native';
 import {
   Bookmark,
-  BookOpen,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -46,20 +47,29 @@ import {
   type ReaderPreferences,
 } from '../services/readerPreferences';
 import {
+  resolveReaderFontFamily,
+  type ReaderFontId,
+} from '../services/readerFonts';
+import { ReaderFontPicker } from '../components/ReaderFontPicker';
+import {
   narrationPipelineService,
   type ChapterAudioStatus,
   type ChapterPreparationProgress,
 } from '../services/narrationPipeline';
 import { VoicePickerModal } from '../components/VoicePickerModal';
 import { ReaderPlayerBar } from '../components/ReaderPlayerBar';
-import { useNarrationPlayer } from '../state/NarrationPlayerProvider';
+import { ListenPlayerView } from '../components/ListenPlayerView';
+import { AudioIntroModal } from '../components/AudioIntroModal';
 import { narrationPlayerService } from '../services/narrationPlayer';
+import { useNarrationPlayer } from '../state/NarrationPlayerProvider';
 import { AppButton } from '../components/AppButton';
 import { fixLigatureSplits, isAbbreviationOrInitial } from '../services/textNormalizer';
 import { useAppTheme } from '../theme/ThemeProvider';
 import { radius, spacing } from '../theme/tokens';
-import type { Book, BookChapter, ChapterPage } from '../types/library';
+import type { Book, BookChapter, BookIntroPlan, ChapterPage } from '../types/library';
 import type { RootStackParamList } from '../types/navigation';
+
+const SHORT_INTRO_CHAPTER_ID = '__short_intro__';
 
 type RouteProps = NativeStackScreenProps<RootStackParamList, 'Reader'>['route'];
 
@@ -80,6 +90,25 @@ function cleanDisplayText(text: string): string {
   return fixLigatureSplits(cleaned);
 }
 
+function mergeBlockStrings(prevText: string, currText: string): string {
+  const p = prevText.trim();
+  const c = currText.trim();
+  const compoundPrefix = /\b(self|well|half|all|ex|non|anti)[-\u00AD]$/i;
+  if (/[-\u00AD]$/.test(p) && !compoundPrefix.test(p)) {
+    return `${p.slice(0, -1)}${c}`;
+  }
+  const separator = /[-—\u00AD]$/.test(p) ? '' : ' ';
+  return `${p}${separator}${c}`;
+}
+
+type DisplaySentence = ChapterPage['blocks'][number]['sentences'][number] & {
+  displayText: string;
+};
+
+type DisplayBlock = Omit<ChapterPage['blocks'][number], 'sentences'> & {
+  displayText: string;
+  sentences: DisplaySentence[];
+};
 function parseChapterHeading(title?: string): { chapterTag: string | null; chapterTitle: string } {
   if (!title) return { chapterTag: null, chapterTitle: '' };
   const trimmed = title.trim();
@@ -101,10 +130,21 @@ export function ReaderScreen() {
   const { colors, isDark, preference, setPreference } = useAppTheme();
   const navigation = useNavigation();
   const route = useRoute<RouteProps>();
-  const { bookId, initialChapterId, initialSentenceIndex, mode } = route.params;
+  const { bookId, initialChapterId, initialSentenceIndex, mode, initialPlayAction } =
+    route.params;
   const [readerMode, setReaderMode] = useState<'read' | 'audiobook'>(
     mode ?? 'read',
   );
+  const [listenTab, setListenTab] = useState<'listen' | 'read'>('listen');
+
+  useEffect(() => {
+    if (mode) {
+      setReaderMode(mode);
+      if (mode === 'audiobook') {
+        setListenTab('listen');
+      }
+    }
+  }, [mode]);
 
   // Book & Chapter state
   const [book, setBook] = useState<Book | null>(null);
@@ -113,9 +153,15 @@ export function ReaderScreen() {
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<ChapterPage | null>(null);
 
-  const displayBlocks = useMemo(() => {
+  const pageCacheRef = useRef<Map<string, ChapterPage>>(new Map());
+
+  useEffect(() => {
+    pageCacheRef.current.clear();
+  }, [bookId]);
+
+  const displayBlocks = useMemo<DisplayBlock[]>(() => {
     if (!page?.blocks || page.blocks.length === 0) return [];
-    const result: ChapterPage['blocks'][number][] = [];
+    const merged: ChapterPage['blocks'][number][] = [];
 
     function shouldMergeBlocks(
       prev: ChapterPage['blocks'][number],
@@ -130,7 +176,7 @@ export function ReaderScreen() {
 
       const firstChar = c[0];
       if (firstChar >= 'a' && firstChar <= 'z') return true;
-      if (/^[,;:\]\)}»—]/.test(c)) return true;
+      if (/^[,;:\])}»—]/.test(c)) return true;
 
       const endsWithTerm = /[.!?”"’»]$/.test(p) && !isAbbreviationOrInitial(p);
       if (!endsWithTerm) {
@@ -151,28 +197,30 @@ export function ReaderScreen() {
     }
 
     for (const block of page.blocks) {
-      if (result.length === 0) {
-        result.push(block);
+      if (merged.length === 0) {
+        merged.push(block);
       } else {
-        const last = result[result.length - 1];
+        const last = merged[merged.length - 1];
         if (shouldMergeBlocks(last, block)) {
-          const separator = /[-—\u00AD]$/.test(last.text.trim()) ? '' : ' ';
-          const mergedText = `${last.text.trim()}${separator}${block.text.trim()}`;
-          const mergedSentences = [
-            ...(last.sentences || []),
-            ...(block.sentences || []),
-          ];
-          result[result.length - 1] = {
+          merged[merged.length - 1] = {
             ...last,
-            text: mergedText,
-            sentences: mergedSentences,
+            text: mergeBlockStrings(last.text, block.text),
+            sentences: [...(last.sentences || []), ...(block.sentences || [])],
           };
         } else {
-          result.push(block);
+          merged.push(block);
         }
       }
     }
-    return result;
+
+    return merged.map(block => ({
+      ...block,
+      displayText: cleanDisplayText(block.text),
+      sentences: (block.sentences || []).map(sentence => ({
+        ...sentence,
+        displayText: cleanDisplayText(sentence.text).trim(),
+      })),
+    }));
   }, [page?.blocks]);
 
   const [loading, setLoading] = useState(true);
@@ -186,6 +234,7 @@ export function ReaderScreen() {
   const [preferences, setPreferences] = useState<ReaderPreferences>(
     defaultReaderPreferences,
   );
+  const readerFontFamily = resolveReaderFontFamily(preferences.fontFamily);
   const [annotations, setAnnotations] = useState<BookAnnotation[]>([]);
 
   // Modals & Panels
@@ -204,30 +253,90 @@ export function ReaderScreen() {
   const [noteText, setNoteText] = useState('');
 
   // Narration state
+  const focusMode = preferences.autoHide === true;
+  const toggleFocus = () => {
+    const updated = {...preferences, autoHide: !focusMode};
+    setPreferences(updated);
+    readerPreferencesRepository.set(updated).catch(() => {});
+  };
+  const [controlsHidden, setControlsHidden] = useState(false);
+  const [onlineVoice, setOnlineVoice] = useState('');
+  const [bookVoice, setBookVoice] = useState<import('../services/narrationPipeline').NarrationPreferences | null>(null);
   const [showVoicePicker, setShowVoicePicker] = useState(false);
+  const [showAudioIntroModal, setShowAudioIntroModal] = useState(false);
+  const [introPlan, setIntroPlan] = useState<BookIntroPlan | null>(null);
   const [isListeningSentence, setIsListeningSentence] = useState(false);
   const [chapterAudioStatus, setChapterAudioStatus] = useState<ChapterAudioStatus | null>(null);
   const [chapterPrepProgress, setChapterPrepProgress] = useState<ChapterPreparationProgress | null>(null);
+  const [chapterTimeline, setChapterTimeline] = useState<{
+    durationMs: number;
+    segmentDurationsMs: number[];
+  }>({ durationMs: 0, segmentDurationsMs: [] });
+  const [idleOffsetInSentenceMs, setIdleOffsetInSentenceMs] = useState(0);
 
   // Narration player integration
-  const { playerState, isPlaying, play, pause } = useNarrationPlayer();
+  const {
+    playerState,
+    isPlaying,
+    isBuffering,
+    play,
+    playShortIntro,
+    playAtTime,
+    pause,
+    resume,
+    stop,
+    skipTime,
+    seekTime,
+    setSpeed,
+    setSleepTimer,
+  } = useNarrationPlayer();
 
-  const handleToggleMode = useCallback(async () => {
-    if (readerMode === 'read') {
-      setReaderMode('audiobook');
-    } else {
-      if (isPlaying) {
-        await pause();
-      }
-      setReaderMode('read');
+  const refreshSpeech = useCallback(() => {
+    narrationPipelineService.getPreferences?.(bookId)?.then(setBookVoice).catch(() => {});
+    NativeModules.NarrationEngine?.speechSettings?.(bookId).then((s: any) => setOnlineVoice(s.cloud || '')).catch(() => {});
+  }, [bookId]);
+  useEffect(refreshSpeech, [refreshSpeech]);
+  useEffect(() => {
+    if (!focusMode || showSearch || showAppearance || showChapters || readerMode !== 'read') {
+      setControlsHidden(false);
+      return;
     }
-  }, [readerMode, isPlaying, pause]);
+    if (controlsHidden) return;
+    const delay = setTimeout(() => setControlsHidden(true), 4000);
+    return () => clearTimeout(delay);
+  }, [focusMode, controlsHidden, showSearch, showAppearance, showChapters, readerMode]);
+
+  useEffect(() => {
+    if ((readerMode === 'audiobook' && listenTab === 'listen') || !page || isPlaying || loading || showAppearance || showChapters) return;
+    let start = Date.now();
+    let foreground = AppState.currentState === 'active';
+    const record = () => {
+      const now = Date.now();
+      if (foreground && navigation.isFocused?.() !== false) NativeModules.StorageBackup?.addReadingTime?.(Math.min(15000, now - start));
+      start = now;
+    };
+    const interval = setInterval(record, 10000);
+    const sub = AppState.addEventListener('change', state => {record(); foreground = state === 'active';});
+    return () => { clearInterval(interval); sub.remove(); record(); };
+  }, [readerMode, listenTab, isPlaying, loading, showAppearance, showChapters, page, navigation]);
+
+  const playRef = useRef(play);
+  playRef.current = play;
+  const playShortIntroRef = useRef(playShortIntro);
+  playShortIntroRef.current = playShortIntro;
+  const handledPlayActionRef = useRef<string | null>(null);
 
   const [userScrolledAway, setUserScrolledAway] = useState(false);
   const scrollPauseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const listRef = useRef<FlatList>(null);
+  const listRef = useRef<FlatList<DisplayBlock>>(null);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollToTopOnPageLoadRef = useRef(false);
+  const scrollToSentenceOnLoadRef = useRef<number | null>(null);
+  const updateActiveSentenceOnPageLoadRef = useRef(false);
+  const pendingPlayerChapterRef = useRef<string | null>(null);
+  const prevPlayerChapterIdRef = useRef<string | null>(playerState.chapterId);
+  const lastSyncedSentenceRef = useRef<{ chapterId: string; sentenceIndex: number } | null>(null);
   const currentChapter = chapters[currentChapterIndex];
 
   const isNarrationActive =
@@ -236,6 +345,8 @@ export function ReaderScreen() {
     (playerState.state === 'playing' ||
       playerState.state === 'buffering' ||
       playerState.state === 'paused');
+  const isNarrationActiveRef = useRef(isNarrationActive);
+  isNarrationActiveRef.current = isNarrationActive;
 
   useEffect(() => {
     return () => {
@@ -246,14 +357,14 @@ export function ReaderScreen() {
 
   // Save exact sentence position
   const persistSentencePosition = useCallback(
-    async (sentenceIndex: number) => {
+    async (sentenceIndex: number, audioOffsetMs = 0) => {
       if (!currentChapter) return;
       try {
         await bookLibraryService.saveReadingPosition({
           bookId,
           chapterId: currentChapter.id,
           sentenceIndex,
-          audioOffsetMs: 0,
+          audioOffsetMs,
           updatedAt: new Date().toISOString(),
         });
         setSaveStatus('Saved');
@@ -271,22 +382,79 @@ export function ReaderScreen() {
     if (
       readerMode === 'audiobook' &&
       isNarrationActive &&
-      playerState.sentenceIndex !== undefined
+      playerState.sentenceIndex !== undefined &&
+      (!pendingPlayerChapterRef.current ||
+        playerState.chapterId === pendingPlayerChapterRef.current)
     ) {
       setActiveSentenceIndex(playerState.sentenceIndex);
-      persistSentencePosition(playerState.sentenceIndex);
+      if (playerState.chapterId === currentChapter?.id && playerState.state === 'playing') {
+        persistSentencePosition(playerState.sentenceIndex);
+      }
     }
   }, [
     readerMode,
     isNarrationActive,
+    playerState.chapterId,
     playerState.sentenceIndex,
+    currentChapter?.id,
     persistSentencePosition,
+  ]);
+
+  // Follow automatic chapter transitions from the playback service
+  useEffect(() => {
+    if (playerState.bookId !== bookId) {
+      prevPlayerChapterIdRef.current = playerState.chapterId;
+      return;
+    }
+    if (pendingPlayerChapterRef.current) {
+      if (playerState.chapterId === pendingPlayerChapterRef.current) {
+        pendingPlayerChapterRef.current = null;
+      } else {
+        return;
+      }
+    }
+    const prevChap = prevPlayerChapterIdRef.current;
+    prevPlayerChapterIdRef.current = playerState.chapterId;
+
+    if (
+      readerMode === 'audiobook' &&
+      (listenTab === 'listen' || !userScrolledAway) &&
+      (playerState.state === 'playing' || playerState.state === 'buffering') &&
+      playerState.chapterId &&
+      prevChap &&
+      playerState.chapterId !== prevChap &&
+      currentChapter &&
+      playerState.chapterId !== currentChapter.id
+    ) {
+      const nextIdx = chapters.findIndex(c => c.id === playerState.chapterId);
+      if (nextIdx >= 0) {
+        scrollToTopOnPageLoadRef.current = true;
+        scrollToSentenceOnLoadRef.current = null;
+        updateActiveSentenceOnPageLoadRef.current = false;
+        lastSyncedSentenceRef.current = null;
+        setCurrentChapterIndex(nextIdx);
+        setOffset(0);
+        setActiveSentenceIndex(playerState.sentenceIndex ?? 0);
+      }
+    }
+  }, [
+    bookId,
+    chapters,
+    currentChapter,
+    listenTab,
+    playerState.bookId,
+    playerState.chapterId,
+    playerState.sentenceIndex,
+    playerState.state,
+    readerMode,
+    userScrolledAway,
   ]);
 
   // Auto-scroll to center the currently spoken sentence
   useEffect(() => {
     if (
       readerMode !== 'audiobook' ||
+      listenTab !== 'read' ||
       !isNarrationActive ||
       !isPlaying ||
       userScrolledAway ||
@@ -308,7 +476,9 @@ export function ReaderScreen() {
       }
     }
   }, [
+    displayBlocks,
     readerMode,
+    listenTab,
     isNarrationActive,
     isPlaying,
     userScrolledAway,
@@ -316,16 +486,33 @@ export function ReaderScreen() {
     playerState.sentenceIndex,
   ]);
 
-  // Auto-advance page when audio advances past the visible page
+  // Auto-advance or rewind page ONLY when the spoken sentence actively moves off-page
   useEffect(() => {
     if (
       readerMode !== 'audiobook' ||
       !isNarrationActive ||
+      (listenTab === 'read' && userScrolledAway) ||
+      !currentChapter ||
       !page ||
+      page.chapterId !== currentChapter.id ||
       page.blocks.length === 0
     ) {
       return;
     }
+
+    const targetSentence = playerState.sentenceIndex;
+    const prevSynced = lastSyncedSentenceRef.current;
+    if (
+      prevSynced &&
+      prevSynced.chapterId === currentChapter.id &&
+      prevSynced.sentenceIndex === targetSentence
+    ) {
+      return;
+    }
+    lastSyncedSentenceRef.current = {
+      chapterId: currentChapter.id,
+      sentenceIndex: targetSentence,
+    };
 
     const currentSentences = page.blocks.flatMap(b => b.sentences || []);
     if (currentSentences.length === 0) return;
@@ -333,18 +520,86 @@ export function ReaderScreen() {
     const minIdx = currentSentences[0].index;
     const maxIdx = currentSentences[currentSentences.length - 1].index;
 
-    // If audio moved beyond current page and there is a next page
-    if (playerState.sentenceIndex > maxIdx && page.nextOffset !== null) {
+    if (targetSentence >= minIdx && targetSentence <= maxIdx) {
+      return;
+    }
+
+    let cancelled = false;
+    scrollToTopOnPageLoadRef.current = false;
+    scrollToSentenceOnLoadRef.current = targetSentence;
+    if (typeof bookLibraryService.getSentencePageOffset === 'function') {
+      bookLibraryService
+        .getSentencePageOffset(bookId, currentChapter.id, targetSentence)
+        .then(exactOffset => {
+          if (cancelled) return;
+          if (exactOffset !== null && exactOffset !== page.offset) {
+            setOffset(exactOffset);
+          } else if (targetSentence > maxIdx && page.nextOffset !== null) {
+            setOffset(page.nextOffset);
+          } else if (targetSentence < minIdx && page.offset > 0) {
+            setOffset(Math.max(0, page.offset - 24));
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (targetSentence > maxIdx && page.nextOffset !== null) {
+            setOffset(page.nextOffset);
+          } else if (targetSentence < minIdx && page.offset > 0) {
+            setOffset(Math.max(0, page.offset - 24));
+          }
+        });
+    } else if (targetSentence > maxIdx && page.nextOffset !== null) {
       setOffset(page.nextOffset);
-    } else if (playerState.sentenceIndex < minIdx && page.offset > 0) {
+    } else if (targetSentence < minIdx && page.offset > 0) {
       setOffset(Math.max(0, page.offset - 24));
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [
+    bookId,
+    currentChapter,
     readerMode,
+    listenTab,
     isNarrationActive,
+    userScrolledAway,
     page,
     playerState.sentenceIndex,
   ]);
+
+  // Apply pending scroll-to-top or scroll-to-sentence after a new page renders
+  useEffect(() => {
+    if (!page || !listRef.current) return;
+    const targetSentence = scrollToSentenceOnLoadRef.current;
+    if (targetSentence !== null) {
+      const blockIdx = displayBlocks.findIndex(b =>
+        b.sentences?.some(s => s.index === targetSentence),
+      );
+      if (blockIdx >= 0) {
+        scrollToSentenceOnLoadRef.current = null;
+        scrollToTopOnPageLoadRef.current = false;
+        try {
+          listRef.current.scrollToIndex({
+            index: blockIdx,
+            viewPosition: 0.35,
+            animated: false,
+          });
+        } catch {
+          // Non-fatal
+        }
+        return;
+      }
+    }
+    if (scrollToTopOnPageLoadRef.current) {
+      scrollToTopOnPageLoadRef.current = false;
+      try {
+        listRef.current.scrollToOffset({ offset: 0, animated: false });
+      } catch {
+        // Non-fatal
+      }
+    }
+  }, [page, displayBlocks]);
 
   const currentPageSentenceCount = useMemo(() => {
     if (!page) return 20;
@@ -355,18 +610,51 @@ export function ReaderScreen() {
   const handleScrollBeginDrag = () => {
     setUserScrolledAway(true);
     if (scrollPauseTimeoutRef.current) clearTimeout(scrollPauseTimeoutRef.current);
-    scrollPauseTimeoutRef.current = setTimeout(() => {
-      setUserScrolledAway(false);
-    }, 10000);
-  };
-
-  const handleReturnToNarration = () => {
-    setUserScrolledAway(false);
-    if (scrollPauseTimeoutRef.current) clearTimeout(scrollPauseTimeoutRef.current);
-    const blockIdx = page?.blocks.findIndex(b =>
+    const onSpokenPage = displayBlocks.some(b =>
       b.sentences?.some(s => s.index === playerState.sentenceIndex),
     );
-    if (blockIdx !== undefined && blockIdx >= 0 && listRef.current) {
+    if (onSpokenPage) {
+      scrollPauseTimeoutRef.current = setTimeout(() => {
+        setUserScrolledAway(false);
+      }, 10000);
+    }
+  };
+
+  const handleClearScrollAway = useCallback(() => {
+    if (scrollPauseTimeoutRef.current) clearTimeout(scrollPauseTimeoutRef.current);
+    setUserScrolledAway(false);
+    lastSyncedSentenceRef.current = null;
+  }, []);
+
+  const handleReturnToNarration = useCallback(async () => {
+    setUserScrolledAway(false);
+    lastSyncedSentenceRef.current = null;
+    if (scrollPauseTimeoutRef.current) clearTimeout(scrollPauseTimeoutRef.current);
+    if (!currentChapter || playerState.bookId !== bookId) return;
+
+    if (playerState.chapterId && playerState.chapterId !== currentChapter.id) {
+      const chapIdx = chapters.findIndex(c => c.id === playerState.chapterId);
+      if (chapIdx >= 0) {
+        scrollToSentenceOnLoadRef.current = playerState.sentenceIndex;
+        setCurrentChapterIndex(chapIdx);
+        if (typeof bookLibraryService.getSentencePageOffset === 'function') {
+          const exactOffset = await bookLibraryService.getSentencePageOffset(
+            bookId,
+            playerState.chapterId,
+            playerState.sentenceIndex,
+          );
+          setOffset(exactOffset ?? 0);
+        } else {
+          setOffset(0);
+        }
+        return;
+      }
+    }
+
+    const blockIdx = displayBlocks.findIndex(b =>
+      b.sentences?.some(s => s.index === playerState.sentenceIndex),
+    );
+    if (blockIdx >= 0 && listRef.current) {
       try {
         listRef.current.scrollToIndex({
           index: blockIdx,
@@ -376,8 +664,153 @@ export function ReaderScreen() {
       } catch {
         // Non-fatal
       }
+    } else if (typeof bookLibraryService.getSentencePageOffset === 'function') {
+      const exactOffset = await bookLibraryService.getSentencePageOffset(
+        bookId,
+        currentChapter.id,
+        playerState.sentenceIndex,
+      );
+      if (exactOffset !== null && exactOffset !== offset) {
+        scrollToSentenceOnLoadRef.current = playerState.sentenceIndex;
+        setOffset(exactOffset);
+      }
     }
-  };
+  }, [
+    bookId,
+    chapters,
+    currentChapter,
+    displayBlocks,
+    offset,
+    playerState.bookId,
+    playerState.chapterId,
+    playerState.sentenceIndex,
+  ]);
+
+  const handleTurnPage = useCallback(
+    (nextOffset: number) => {
+      if (scrollPauseTimeoutRef.current) {
+        clearTimeout(scrollPauseTimeoutRef.current);
+      }
+      scrollToTopOnPageLoadRef.current = true;
+      scrollToSentenceOnLoadRef.current = null;
+      updateActiveSentenceOnPageLoadRef.current = !isNarrationActive;
+      if (isNarrationActive) {
+        setUserScrolledAway(true);
+      }
+      setOffset(Math.max(0, nextOffset));
+    },
+    [isNarrationActive],
+  );
+
+  const handleSwitchChapter = useCallback(
+    async (targetIndex: number, syncPlayer: boolean) => {
+      const clamped = Math.max(0, Math.min(chapters.length - 1, targetIndex));
+      const targetChapter = chapters[clamped];
+      if (!targetChapter) return;
+      if (scrollPauseTimeoutRef.current) {
+        clearTimeout(scrollPauseTimeoutRef.current);
+      }
+      scrollToTopOnPageLoadRef.current = true;
+      scrollToSentenceOnLoadRef.current = null;
+      updateActiveSentenceOnPageLoadRef.current = false;
+      lastSyncedSentenceRef.current = null;
+      setUserScrolledAway(false);
+      setCurrentChapterIndex(clamped);
+      setOffset(0);
+      setActiveSentenceIndex(0);
+
+      if (syncPlayer && playerState.bookId === bookId) {
+        if (playerState.state === 'playing' || playerState.state === 'buffering') {
+          pendingPlayerChapterRef.current = targetChapter.id;
+          await play(
+            bookId,
+            targetChapter.id,
+            0,
+            undefined,
+            undefined,
+            undefined,
+            currentPageSentenceCount,
+          );
+        } else if (playerState.chapterId !== targetChapter.id) {
+          await stop();
+        }
+      }
+    },
+    [
+      bookId,
+      chapters,
+      currentPageSentenceCount,
+      play,
+      playerState.bookId,
+      playerState.chapterId,
+      playerState.state,
+      stop,
+    ],
+  );
+
+  const handleStepSentence = useCallback(
+    async (delta: number) => {
+      if (!currentChapter) return;
+      const total =
+        page?.totalSentences ||
+        chapterAudioStatus?.totalSegments ||
+        currentPageSentenceCount ||
+        1;
+      const target = Math.max(0, Math.min(total - 1, activeSentenceIndex + delta));
+      setActiveSentenceIndex(target);
+      persistSentencePosition(target);
+
+      const pageSentences = page?.blocks.flatMap(b => b.sentences || []) ?? [];
+      const minIdx = pageSentences[0]?.index;
+      const maxIdx = pageSentences[pageSentences.length - 1]?.index;
+
+      if (minIdx !== undefined && maxIdx !== undefined && target >= minIdx && target <= maxIdx) {
+        const blockIdx = displayBlocks.findIndex(b =>
+          b.sentences?.some(s => s.index === target),
+        );
+        if (blockIdx >= 0 && listRef.current) {
+          try {
+            listRef.current.scrollToIndex({
+              index: blockIdx,
+              viewPosition: 0.35,
+              animated: true,
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+      } else if (typeof bookLibraryService.getSentencePageOffset === 'function') {
+        const exactOffset = await bookLibraryService.getSentencePageOffset(
+          bookId,
+          currentChapter.id,
+          target,
+        );
+        if (exactOffset !== null && exactOffset !== offset) {
+          scrollToSentenceOnLoadRef.current = target;
+          setOffset(exactOffset);
+        }
+      } else if (minIdx !== undefined && maxIdx !== undefined) {
+        if (target > maxIdx && page?.nextOffset !== null && page?.nextOffset !== undefined) {
+          scrollToSentenceOnLoadRef.current = target;
+          setOffset(page.nextOffset);
+        } else if (target < minIdx && (page?.offset ?? 0) > 0) {
+          scrollToSentenceOnLoadRef.current = target;
+          setOffset(Math.max(0, (page?.offset ?? 0) - 24));
+        }
+      }
+    },
+    [
+      activeSentenceIndex,
+      bookId,
+      chapterAudioStatus?.totalSegments,
+      currentChapter,
+      currentPageSentenceCount,
+      displayBlocks,
+      offset,
+      page,
+      persistSentencePosition,
+    ],
+  );
 
   const returnChipThemed = useMemo(
     () => ({
@@ -395,10 +828,15 @@ export function ReaderScreen() {
     [colors.listen],
   );
 
-  // 1. Load preferences
+  // 1. Load preferences and refresh whenever ReaderScreen regains focus
   useEffect(() => {
-    readerPreferencesRepository.get().then(setPreferences).catch(() => undefined);
-  }, []);
+    const syncReaderPrefs = () => {
+      readerPreferencesRepository.get().then(setPreferences).catch(() => undefined);
+    };
+    syncReaderPrefs();
+    const unsubscribe = navigation.addListener?.('focus', syncReaderPrefs);
+    return unsubscribe;
+  }, [navigation]);
 
   // 2. Load annotations for this book
   const refreshAnnotations = useCallback(async () => {
@@ -416,7 +854,7 @@ export function ReaderScreen() {
 
   // Chapter audio status & preparation progress
   const refreshAudioStatus = useCallback(async () => {
-    if (!currentChapter) {
+    if (readerMode !== 'audiobook' || !currentChapter) {
       setChapterAudioStatus(null);
       return;
     }
@@ -429,11 +867,372 @@ export function ReaderScreen() {
     } catch {
       // Non-fatal
     }
-  }, [bookId, currentChapter]);
+  }, [bookId, currentChapter, readerMode]);
 
   useEffect(() => {
     refreshAudioStatus();
   }, [refreshAudioStatus]);
+
+  // Fetch chapter timeline (durations per sentence) for scrubber & 10s skip preview
+  useEffect(() => {
+    if (readerMode !== 'audiobook' || !currentChapter) return;
+    if (typeof narrationPlayerService?.getChapterTimeline !== 'function') return;
+    let active = true;
+    narrationPlayerService
+      .getChapterTimeline(
+        bookId,
+        currentChapter.id,
+        bookVoice?.voiceId ?? playerState.voiceId,
+        bookVoice?.expression ?? playerState.expression,
+        bookVoice?.multiVoice ?? playerState.multiVoice,
+      )
+      .then(info => {
+        if (active) {
+          setChapterTimeline(info);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [
+    bookId,
+    chapterAudioStatus?.readySegments,
+    bookVoice,
+    currentChapter,
+    playerState.expression,
+    playerState.multiVoice,
+    playerState.voiceId,
+    readerMode,
+  ]);
+
+  const isShortIntroInPlayer =
+    playerState.bookId === bookId &&
+    playerState.chapterId === SHORT_INTRO_CHAPTER_ID &&
+    playerState.state !== 'idle' &&
+    playerState.state !== 'ended';
+
+  const isCurrentChapterInPlayer =
+    playerState.bookId === bookId &&
+    playerState.chapterId === currentChapter?.id &&
+    playerState.state !== 'idle' &&
+    playerState.state !== 'ended';
+
+  const isAudioSessionActive = isCurrentChapterInPlayer || isShortIntroInPlayer;
+
+  const isAtIntroSection = Boolean(
+    introPlan?.hasIntro &&
+      (currentChapterIndex < introPlan.storyStartChapterIndex ||
+        (currentChapterIndex === introPlan.storyStartChapterIndex &&
+          activeSentenceIndex < introPlan.storyStartSentenceIndex)),
+  );
+
+  const restoredOffset = useRef<{chapter: string; ms: number} | null>(null);
+  useEffect(() => {
+    const saved = restoredOffset.current;
+    if (saved && currentChapter?.id === saved.chapter && !isCurrentChapterInPlayer) {
+      setIdleOffsetInSentenceMs(saved.ms);
+      restoredOffset.current = null;
+      return;
+    }
+    setIdleOffsetInSentenceMs(0);
+  }, [currentChapter?.id, isCurrentChapterInPlayer]);
+
+  const listenTotalSentences =
+    page?.totalSentences ||
+    chapterAudioStatus?.totalSegments ||
+    (page?.blocks.reduce((acc, b) => acc + (b.sentences?.length || 0), 0) || 1);
+
+  const effectiveSegmentDurations = useMemo(() => {
+    if (chapterTimeline.segmentDurationsMs.length > 0) {
+      return chapterTimeline.segmentDurationsMs;
+    }
+    const total = Math.max(1, listenTotalSentences);
+    const durations = new Array<number>(total).fill(3200);
+    if (page?.blocks) {
+      for (const b of page.blocks) {
+        for (const s of b.sentences || []) {
+          if (s.index >= 0 && s.index < total) {
+            durations[s.index] = Math.min(
+              12000,
+              Math.max(1200, (s.text?.length || 45) * 62 + 260),
+            );
+          }
+        }
+      }
+    }
+    return durations;
+  }, [chapterTimeline.segmentDurationsMs, listenTotalSentences, page?.blocks]);
+
+  const effectiveChapterDurationMs = useMemo(() => {
+    if (chapterTimeline.durationMs > 0) {
+      return chapterTimeline.durationMs;
+    }
+    return effectiveSegmentDurations.reduce((sum, d) => sum + d, 0);
+  }, [chapterTimeline.durationMs, effectiveSegmentDurations]);
+
+  const sumChapterOffsetMs = useCallback(
+    (sentenceIndex: number, offsetInSentenceMs: number): number => {
+      let sum = 0;
+      const limit = Math.min(Math.max(0, sentenceIndex), effectiveSegmentDurations.length);
+      for (let i = 0; i < limit; i++) {
+        sum += effectiveSegmentDurations[i] ?? 0;
+      }
+      const maxCur = effectiveSegmentDurations[sentenceIndex] ?? 0;
+      const clampedInSeg =
+        maxCur > 0 ? Math.min(maxCur, Math.max(0, offsetInSentenceMs)) : 0;
+      return sum + clampedInSeg;
+    },
+    [effectiveSegmentDurations],
+  );
+
+  const idleChapterPositionMs = useMemo(
+    () => sumChapterOffsetMs(activeSentenceIndex, idleOffsetInSentenceMs),
+    [activeSentenceIndex, idleOffsetInSentenceMs, sumChapterOffsetMs],
+  );
+
+  const listenDisplayPositionMs = isShortIntroInPlayer
+    ? playerState.positionMs
+    : isCurrentChapterInPlayer
+    ? playerState.durationMs <= 0 &&
+      playerState.positionMs <= 0 &&
+      playerState.sentenceIndex > 0
+      ? sumChapterOffsetMs(playerState.sentenceIndex, 0)
+      : playerState.positionMs
+    : idleChapterPositionMs;
+  const listenDisplayDurationMs = isShortIntroInPlayer
+    ? playerState.durationMs > 0
+      ? playerState.durationMs
+      : Math.max(1000, (introPlan?.estimatedDurationSec ?? 0) * 1000)
+    : isCurrentChapterInPlayer && playerState.durationMs > 0
+    ? playerState.durationMs
+    : effectiveChapterDurationMs;
+
+  const mapChapterMsToSentence = useCallback(
+    (targetMs: number): { sentenceIndex: number; offsetMs: number } => {
+      const clamped = Math.max(0, targetMs);
+      let running = 0;
+      for (let i = 0; i < effectiveSegmentDurations.length; i++) {
+        const segDur = effectiveSegmentDurations[i] ?? 0;
+        if (segDur <= 0) continue;
+        if (clamped < running + segDur) {
+          return { sentenceIndex: i, offsetMs: clamped - running };
+        }
+        running += segDur;
+      }
+      const lastIdx = Math.max(0, effectiveSegmentDurations.length - 1);
+      return { sentenceIndex: lastIdx, offsetMs: 0 };
+    },
+    [effectiveSegmentDurations],
+  );
+
+  const handleListenPlayPause = useCallback(async () => {
+    if (!currentChapter) return;
+    if (isAudioSessionActive) {
+      if (isPlaying) {
+        await pause();
+      } else {
+        handleClearScrollAway();
+        await resume();
+      }
+      return;
+    }
+    handleClearScrollAway();
+    if (idleOffsetInSentenceMs > 0 && typeof playAtTime === 'function') {
+      await playAtTime(
+        bookId,
+        currentChapter.id,
+        idleChapterPositionMs,
+        undefined,
+        undefined,
+        undefined,
+        currentPageSentenceCount,
+      );
+    } else {
+      await play(
+        bookId,
+        currentChapter.id,
+        activeSentenceIndex,
+        undefined,
+        undefined,
+        undefined,
+        currentPageSentenceCount,
+      );
+    }
+  }, [
+    activeSentenceIndex,
+    bookId,
+    currentChapter,
+    currentPageSentenceCount,
+    handleClearScrollAway,
+    idleChapterPositionMs,
+    idleOffsetInSentenceMs,
+    isAudioSessionActive,
+    isPlaying,
+    pause,
+    play,
+    playAtTime,
+    resume,
+  ]);
+
+  const handleSkipSeconds = useCallback(
+    async (deltaSec: number) => {
+      if (!currentChapter) return;
+      if (isAudioSessionActive) {
+        handleClearScrollAway();
+        await skipTime(deltaSec * 1000);
+        return;
+      }
+      const targetMs = Math.max(
+        0,
+        Math.min(
+          effectiveChapterDurationMs,
+          idleChapterPositionMs + deltaSec * 1000,
+        ),
+      );
+      const { sentenceIndex, offsetMs } = mapChapterMsToSentence(targetMs);
+      setActiveSentenceIndex(sentenceIndex);
+      setIdleOffsetInSentenceMs(offsetMs);
+      persistSentencePosition(sentenceIndex, offsetMs);
+    },
+    [
+      currentChapter,
+      effectiveChapterDurationMs,
+      handleClearScrollAway,
+      idleChapterPositionMs,
+      isAudioSessionActive,
+      mapChapterMsToSentence,
+      persistSentencePosition,
+      skipTime,
+    ],
+  );
+
+  const handleSeekChapterTimeMs = useCallback(
+    async (targetMs: number) => {
+      if (!currentChapter) return;
+      if (isAudioSessionActive && typeof seekTime === 'function') {
+        handleClearScrollAway();
+        await seekTime(targetMs);
+        return;
+      }
+      const { sentenceIndex, offsetMs } = mapChapterMsToSentence(targetMs);
+      setActiveSentenceIndex(sentenceIndex);
+      setIdleOffsetInSentenceMs(offsetMs);
+      persistSentencePosition(sentenceIndex, offsetMs);
+    },
+    [
+      currentChapter,
+      handleClearScrollAway,
+      isAudioSessionActive,
+      mapChapterMsToSentence,
+      persistSentencePosition,
+      seekTime,
+    ],
+  );
+
+  const jumpToChapterTarget = useCallback(
+    (targetIdx: number, targetSentenceIndex: number) => {
+      const clamped = Math.max(0, Math.min(chapters.length - 1, targetIdx));
+      if (scrollPauseTimeoutRef.current) {
+        clearTimeout(scrollPauseTimeoutRef.current);
+      }
+      scrollToTopOnPageLoadRef.current = targetSentenceIndex === 0;
+      scrollToSentenceOnLoadRef.current =
+        targetSentenceIndex > 0 ? targetSentenceIndex : null;
+      updateActiveSentenceOnPageLoadRef.current = false;
+      lastSyncedSentenceRef.current = null;
+      setUserScrolledAway(false);
+      setCurrentChapterIndex(clamped);
+      setOffset(0);
+      setActiveSentenceIndex(targetSentenceIndex);
+    },
+    [chapters.length],
+  );
+
+  const handleListenShortIntro = useCallback(async () => {
+    if (!introPlan?.hasWrittenIntro || typeof playShortIntro !== 'function') return;
+    setShowAudioIntroModal(false);
+    setReaderMode('audiobook');
+    setListenTab('listen');
+    jumpToChapterTarget(
+      introPlan.storyStartChapterIndex,
+      introPlan.storyStartSentenceIndex,
+    );
+    await playShortIntro(
+      bookId,
+      introPlan.storyStartChapterId,
+      introPlan.storyStartSentenceIndex,
+      undefined,
+      undefined,
+      undefined,
+      currentPageSentenceCount,
+    );
+  }, [
+    bookId,
+    currentPageSentenceCount,
+    introPlan,
+    jumpToChapterTarget,
+    playShortIntro,
+  ]);
+
+  const handleSkipIntroToStory = useCallback(async () => {
+    if (!introPlan?.hasIntro) return;
+    setShowAudioIntroModal(false);
+    const targetChapter = chapters[introPlan.storyStartChapterIndex];
+    if (!targetChapter) return;
+    jumpToChapterTarget(
+      introPlan.storyStartChapterIndex,
+      introPlan.storyStartSentenceIndex,
+    );
+    pendingPlayerChapterRef.current = targetChapter.id;
+    await play(
+      bookId,
+      targetChapter.id,
+      introPlan.storyStartSentenceIndex,
+      undefined,
+      undefined,
+      undefined,
+      currentPageSentenceCount,
+    );
+  }, [
+    bookId,
+    chapters,
+    currentPageSentenceCount,
+    introPlan,
+    jumpToChapterTarget,
+    play,
+  ]);
+
+  const handlePlayFromBeginning = useCallback(async () => {
+    const firstChap = chapters[0];
+    if (!firstChap) return;
+    setShowAudioIntroModal(false);
+    jumpToChapterTarget(0, 0);
+    pendingPlayerChapterRef.current = firstChap.id;
+    await play(
+      bookId,
+      firstChap.id,
+      0,
+      undefined,
+      undefined,
+      undefined,
+      currentPageSentenceCount,
+    );
+  }, [bookId, chapters, currentPageSentenceCount, jumpToChapterTarget, play]);
+
+  const handleSelectListenTab = useCallback(
+    (tab: 'listen' | 'read') => {
+      setListenTab(tab);
+      if (tab === 'read') {
+        setShowSearch(false);
+        handleClearScrollAway();
+        if (isNarrationActive) {
+          handleReturnToNarration();
+        }
+      }
+    },
+    [handleClearScrollAway, handleReturnToNarration, isNarrationActive],
+  );
 
   useEffect(() => {
     const unsub = narrationPipelineService.subscribeChapterProgress(progress => {
@@ -467,8 +1266,11 @@ export function ReaderScreen() {
       bookLibraryService.getBook(bookId),
       bookLibraryService.listChapters(bookId),
       bookLibraryService.getReadingPosition(bookId),
+      typeof bookLibraryService.getBookIntroPlan === 'function'
+        ? bookLibraryService.getBookIntroPlan(bookId).catch(() => null)
+        : Promise.resolve(null),
     ])
-      .then(([bookResult, chaptersResult, positionResult]) => {
+      .then(async ([bookResult, chaptersResult, positionResult, introPlanResult]) => {
         if (!active) return;
         if (!chaptersResult.length) {
           throw new Error('No prepared chapters found. Prepare this book before reading.');
@@ -476,6 +1278,7 @@ export function ReaderScreen() {
 
         setBook(bookResult);
         setChapters(chaptersResult);
+        setIntroPlan(introPlanResult);
 
         // Determine starting chapter & offset
         let targetChapterIndex = 0;
@@ -491,14 +1294,84 @@ export function ReaderScreen() {
           const idx = chaptersResult.findIndex(c => c.id === positionResult.chapterId);
           targetChapterIndex = Math.max(0, idx);
           targetSentenceIndex = positionResult.sentenceIndex;
+          restoredOffset.current = {chapter: positionResult.chapterId, ms: positionResult.audioOffsetMs || 0};
           if (bookResult && bookResult.previewChapterId === positionResult.chapterId) {
             targetOffset = bookResult.previewBlockOffset ?? 0;
           }
         }
 
+        const resolvedChapter = chaptersResult[targetChapterIndex];
+        if (
+          resolvedChapter &&
+          targetSentenceIndex > 0 &&
+          typeof bookLibraryService.getSentencePageOffset === 'function'
+        ) {
+          const exactOffset = await bookLibraryService.getSentencePageOffset(
+            bookId,
+            resolvedChapter.id,
+            targetSentenceIndex,
+          );
+          if (!active) return;
+          if (exactOffset !== null) {
+            targetOffset = exactOffset;
+          }
+        }
+
+        scrollToSentenceOnLoadRef.current =
+          targetSentenceIndex > 0 ? targetSentenceIndex : null;
         setCurrentChapterIndex(targetChapterIndex);
         setOffset(targetOffset);
         setActiveSentenceIndex(targetSentenceIndex);
+
+        const actionKey = initialPlayAction
+          ? `${bookId}:${initialPlayAction}:${initialChapterId ?? ''}:${initialSentenceIndex ?? 0}`
+          : null;
+        if (actionKey && handledPlayActionRef.current !== actionKey) {
+          handledPlayActionRef.current = actionKey;
+          if (
+            initialPlayAction === 'short_intro' &&
+            introPlanResult?.hasWrittenIntro &&
+            typeof playShortIntroRef.current === 'function'
+          ) {
+            playShortIntroRef
+              .current(
+                bookId,
+                introPlanResult.storyStartChapterId,
+                introPlanResult.storyStartSentenceIndex,
+                undefined,
+                undefined,
+                undefined,
+                20,
+              )
+              .catch(() => undefined);
+          } else if (initialPlayAction === 'story_start' && resolvedChapter) {
+            pendingPlayerChapterRef.current = resolvedChapter.id;
+            playRef
+              .current(
+                bookId,
+                resolvedChapter.id,
+                targetSentenceIndex,
+                undefined,
+                undefined,
+                undefined,
+                20,
+              )
+              .catch(() => undefined);
+          } else if (initialPlayAction === 'beginning' && chaptersResult[0]) {
+            pendingPlayerChapterRef.current = chaptersResult[0].id;
+            playRef
+              .current(
+                bookId,
+                chaptersResult[0].id,
+                0,
+                undefined,
+                undefined,
+                undefined,
+                20,
+              )
+              .catch(() => undefined);
+          }
+        }
       })
       .catch(reason => {
         if (active) {
@@ -510,77 +1383,93 @@ export function ReaderScreen() {
     return () => {
       active = false;
     };
-  }, [bookId, initialChapterId, initialSentenceIndex]);
+  }, [bookId, initialChapterId, initialPlayAction, initialSentenceIndex]);
 
-  // 4. Load page text when chapter or offset changes
+  // 4. Load page text when chapter or offset changes, using prefetched cache for instant page turns
   useEffect(() => {
     if (!currentChapter) return;
     let active = true;
-    setLoading(true);
-    setError(null);
+    const chapterId = currentChapter.id;
+    const cacheKeyFor = (off: number) => `${bookId}:${chapterId}:${off}`;
 
-    bookLibraryService
-      .getChapterPage(bookId, currentChapter.id, offset)
-      .then(result => {
-        if (!active) return;
-        setPage(result);
-        setLoading(false);
+    const storeCachedPage = (off: number, value: ChapterPage) => {
+      const cache = pageCacheRef.current;
+      const key = cacheKeyFor(off);
+      if (cache.has(key)) cache.delete(key);
+      cache.set(key, value);
+      if (cache.size > 12) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey) cache.delete(oldestKey);
+      }
+    };
 
-        // Save preview position for quick continue
-        bookLibraryService
-          .savePreviewPosition(bookId, result.chapterId, result.offset)
-          .catch(() => undefined);
+    const normalizeAndPersistSentences = (pageData: ChapterPage) => {
+      const updates = pageData.blocks
+        .flatMap(b => b.sentences || [])
+        .map(s => {
+          const fixed = fixLigatureSplits(s.text);
+          return fixed !== s.text && s.id.length > 0
+            ? { id: s.id, normalizedText: fixed }
+            : null;
+        })
+        .filter((u): u is { id: string; normalizedText: string } => u !== null);
 
-        // On-device ligature normalization for cleaner display & TTS
-        const currentSentences = result.blocks
-          .flatMap(b => b.sentences || [])
-          .map(s => ({ index: s.index, text: s.text, id: s.id }));
+      if (updates.length > 0 && typeof bookLibraryService.updateSentencesBatch === 'function') {
+        bookLibraryService.updateSentencesBatch(updates).catch(() => undefined);
+      }
+    };
 
-        if (currentSentences.length > 0) {
-          const dbUpdates = currentSentences
-            .map(s => {
-              const fixed = fixLigatureSplits(s.text);
-              return fixed !== s.text ? { id: s.id, normalizedText: fixed } : null;
-            })
-            .filter((u): u is { id: string; normalizedText: string } => u !== null && u.id.length > 0);
+    const applyLoadedPage = (result: ChapterPage) => {
+      if (!active) return;
+      storeCachedPage(result.offset, result);
+      setPage(result);
+      setLoading(false);
 
-          if (dbUpdates.length > 0) {
-            bookLibraryService.updateSentencesBatch(dbUpdates).catch(() => undefined);
-          }
+      if (updateActiveSentenceOnPageLoadRef.current) {
+        updateActiveSentenceOnPageLoadRef.current = false;
+        const firstSentence = result.blocks.flatMap(b => b.sentences || [])[0];
+        if (firstSentence && !isNarrationActiveRef.current) {
+          setActiveSentenceIndex(firstSentence.index);
         }
+      }
 
-        // Proactively normalize next page if available
-        if (result.nextOffset !== null && result.nextOffset !== undefined) {
-          const nextOffset = result.nextOffset;
+      bookLibraryService
+        .savePreviewPosition(bookId, result.chapterId, result.offset)
+        .catch(() => undefined);
+
+      normalizeAndPersistSentences(result);
+
+      if (result.nextOffset !== null && result.nextOffset !== undefined) {
+        const nextOffset = result.nextOffset;
+        if (!pageCacheRef.current.has(cacheKeyFor(nextOffset))) {
           bookLibraryService
-            .getChapterPage(bookId, currentChapter.id, nextOffset)
+            .getChapterPage(bookId, chapterId, nextOffset)
             .then(nextPageResult => {
               if (!active) return;
-              const nextSentences = nextPageResult.blocks
-                .flatMap(b => b.sentences || [])
-                .map(s => ({ index: s.index, text: s.text, id: s.id }));
-              if (nextSentences.length > 0) {
-                const nextDbUpdates = nextSentences
-                  .map(s => {
-                    const fixed = fixLigatureSplits(s.text);
-                    return fixed !== s.text ? { id: s.id, normalizedText: fixed } : null;
-                  })
-                  .filter((u): u is { id: string; normalizedText: string } => u !== null && u.id.length > 0);
-
-                if (nextDbUpdates.length > 0) {
-                  bookLibraryService.updateSentencesBatch(nextDbUpdates).catch(() => undefined);
-                }
-              }
+              storeCachedPage(nextOffset, nextPageResult);
+              normalizeAndPersistSentences(nextPageResult);
             })
             .catch(() => undefined);
         }
-      })
-      .catch(reason => {
-        if (active) {
-          setError(reason.message ?? 'This chapter could not be loaded.');
-          setLoading(false);
-        }
-      });
+      }
+    };
+
+    setError(null);
+    const cached = pageCacheRef.current.get(cacheKeyFor(offset));
+    if (cached) {
+      applyLoadedPage(cached);
+    } else {
+      setLoading(true);
+      bookLibraryService
+        .getChapterPage(bookId, chapterId, offset)
+        .then(applyLoadedPage)
+        .catch(reason => {
+          if (active) {
+            setError(reason.message ?? 'This chapter could not be loaded.');
+            setLoading(false);
+          }
+        });
+    }
 
     return () => {
       active = false;
@@ -748,7 +1637,7 @@ export function ReaderScreen() {
   };
 
   // Appearance controls
-  const updateFontFamily = (family: 'serif' | 'sans') => {
+  const updateFontFamily = (family: ReaderFontId) => {
     const updated = { ...preferences, fontFamily: family };
     setPreferences(updated);
     readerPreferencesRepository.set(updated).catch(() => undefined);
@@ -799,6 +1688,35 @@ export function ReaderScreen() {
   const selectedBookmark = selectedAnnotations.find(a => a.type === 'bookmark');
   const selectedNote = selectedAnnotations.find(a => a.type === 'note');
 
+  const isListenPlayerTab = readerMode === 'audiobook' && listenTab === 'listen';
+  const originalAvailable = !!book?.hasRecordedNarration && !!currentChapter &&
+    !!book.recordedChapterIds?.includes(currentChapter.id) && !isShortIntroInPlayer;
+  const originalSelected = originalAvailable && book?.preferOriginal !== false;
+  const caption = page?.blocks.flatMap(b => b.sentences ?? []).find(s =>
+    s.index === (isCurrentChapterInPlayer ? playerState.sentenceIndex : activeSentenceIndex))?.text;
+  const showReadContent = readerMode === 'read' || listenTab === 'read';
+
+  const listenTopbarStyle = useMemo(
+    () => ({
+      borderBottomColor: isListenPlayerTab ? 'transparent' : colors.border,
+    }),
+    [colors.border, isListenPlayerTab],
+  );
+
+  const listenPillBgStyle = useMemo(
+    () => ({
+      backgroundColor: isDark ? '#24243D' : '#E7E7F1',
+    }),
+    [isDark],
+  );
+
+  const listenActiveTabBgStyle = useMemo(
+    () => ({
+      backgroundColor: colors.action,
+    }),
+    [colors.action],
+  );
+
   if (loading && !page) {
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: colors.surface }]}>
@@ -842,104 +1760,290 @@ export function ReaderScreen() {
     );
   }
 
+  const handleBookmarkActiveSentence = () => {
+    if (page && page.blocks.length > 0) {
+      const allSentences = page.blocks.flatMap(b => b.sentences || []);
+      const s =
+        allSentences.find(item => item.index === activeSentenceIndex) ??
+        allSentences[0];
+      handleToggleBookmark(
+        activeSentenceIndex,
+        s ? s.text : 'Bookmarked sentence',
+      );
+    } else {
+      handleToggleBookmark(activeSentenceIndex, 'Bookmarked sentence');
+    }
+  };
+
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.surface }]}>
+    <SafeAreaView
+      style={[
+        styles.safe,
+        {
+          backgroundColor: isListenPlayerTab
+            ? isDark
+              ? '#171829'
+              : colors.canvas
+            : colors.surface,
+        },
+      ]}
+    >
       {/* Top Navigation Bar */}
-      <View style={[styles.topbar, { borderBottomColor: colors.border }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Back"
-          onPress={() => navigation.goBack()}
-          style={styles.topIcon}
-        >
-          <ChevronLeft size={24} color={colors.ink} />
-        </Pressable>
-
-        <View style={styles.headingCopy}>
-          <Text style={[styles.bookTitle, { color: colors.ink }]} numberOfLines={1}>
-            {book?.title ?? 'AI Book Reader'}
-          </Text>
-          <Text style={[styles.chapterLabel, { color: colors.inkMuted }]} numberOfLines={1}>
-            {currentChapter?.title ?? 'Chapter'}
-            {saveStatus ? ` · ${saveStatus}` : ''}
-          </Text>
-        </View>
-
-        <View style={styles.topActions}>
+      {controlsHidden ? <Pressable accessibilityRole="button" accessibilityLabel="Show reading controls"
+        onPress={() => setControlsHidden(false)} style={{alignSelf: 'center', paddingHorizontal: 30, paddingVertical: 12}}>
+        <View style={{width: 36, height: 4, backgroundColor: colors.border, borderRadius: 4}} />
+      </Pressable> : readerMode === 'audiobook' ? (
+        <View style={[styles.topbar, listenTopbarStyle]}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={
-              activeSentenceBookmarked ? 'Remove bookmark' : 'Bookmark this sentence'
-            }
-            onPress={() => {
-              if (page && page.blocks.length > 0) {
-                const s = page.blocks[0].sentences[0];
-                handleToggleBookmark(
-                  activeSentenceIndex,
-                  s ? s.text : 'Bookmarked sentence',
-                );
+            accessibilityLabel="Back"
+            onPress={() => navigation.goBack()}
+            style={styles.topIcon}
+          >
+            <ChevronLeft size={24} color={colors.ink} />
+          </Pressable>
+
+          <View style={styles.listenTabsCenter}>
+            <View
+              accessibilityRole="tablist"
+              style={[styles.listenTabPill, listenPillBgStyle]}
+            >
+              <Pressable
+                accessibilityRole="tab"
+                accessibilityLabel="Listen"
+                accessibilityState={{ selected: listenTab === 'listen' }}
+                onPress={() => handleSelectListenTab('listen')}
+                style={[
+                  styles.listenTabItem,
+                  listenTab === 'listen' && [
+                    styles.listenTabItemActive,
+                    listenActiveTabBgStyle,
+                  ],
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.listenTabLabel,
+                    {
+                      color:
+                        listenTab === 'listen' ? colors.onAction : colors.inkMuted,
+                    },
+                  ]}
+                >
+                  Listen
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="tab"
+                accessibilityLabel="Read"
+                accessibilityState={{ selected: listenTab === 'read' }}
+                onPress={() => handleSelectListenTab('read')}
+                style={[
+                  styles.listenTabItem,
+                  listenTab === 'read' && [
+                    styles.listenTabItemActive,
+                    listenActiveTabBgStyle,
+                  ],
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.listenTabLabel,
+                    {
+                      color:
+                        listenTab === 'read' ? colors.onAction : colors.inkMuted,
+                    },
+                  ]}
+                >
+                  Read
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          <View style={styles.topBarSpacer} />
+        </View>
+      ) : (
+        <View style={[styles.topbar, { borderBottomColor: colors.border }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+            onPress={() => navigation.goBack()}
+            style={styles.topIcon}
+          >
+            <ChevronLeft size={24} color={colors.ink} />
+          </Pressable>
+
+          <View style={styles.headingCopy}>
+            <Text style={[styles.bookTitle, { color: colors.ink }]} numberOfLines={1}>
+              {book?.title ?? 'AI Book Reader'}
+            </Text>
+            <Text style={[styles.chapterLabel, { color: colors.inkMuted }]} numberOfLines={1}>
+              {currentChapter?.title ?? 'Chapter'}
+              {saveStatus ? ` · ${saveStatus}` : ''}
+            </Text>
+          </View>
+
+          <View style={styles.topActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                activeSentenceBookmarked ? 'Remove bookmark' : 'Bookmark this sentence'
               }
-            }}
-            style={styles.topIcon}
-          >
-            <Bookmark
-              size={22}
-              color={activeSentenceBookmarked ? colors.listen : colors.ink}
-              fill={activeSentenceBookmarked ? colors.listen : 'transparent'}
-            />
-          </Pressable>
+              onPress={handleBookmarkActiveSentence}
+              style={styles.topIcon}
+            >
+              <Bookmark
+                size={22}
+                color={activeSentenceBookmarked ? colors.listen : colors.ink}
+                fill={activeSentenceBookmarked ? colors.listen : 'transparent'}
+              />
+            </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={
-              readerMode === 'read'
-                ? 'Switch to Audiobook mode'
-                : 'Switch to Reading mode'
-            }
-            onPress={handleToggleMode}
-            style={[
-              styles.topIcon,
-              readerMode === 'audiobook' && { backgroundColor: colors.brandSoft },
-            ]}
-          >
-            {readerMode === 'read' ? (
-              <Headphones size={22} color={colors.ink} />
-            ) : (
-              <BookOpen size={22} color={colors.brand} />
-            )}
-          </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Search in chapter"
+              onPress={() => setShowSearch(v => !v)}
+              style={styles.topIcon}
+            >
+              <Search size={22} color={colors.ink} />
+            </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Search in chapter"
-            onPress={() => setShowSearch(v => !v)}
-            style={styles.topIcon}
-          >
-            <Search size={22} color={colors.ink} />
-          </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Appearance settings"
+              onPress={() => setShowAppearance(true)}
+              style={styles.topIcon}
+            >
+              <Type size={22} color={colors.ink} />
+            </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Appearance settings"
-            onPress={() => setShowAppearance(true)}
-            style={styles.topIcon}
-          >
-            <Type size={22} color={colors.ink} />
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Chapters"
-            onPress={() => setShowChapters(true)}
-            style={styles.topIcon}
-          >
-            <List size={22} color={colors.ink} />
-          </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Chapters"
+              onPress={() => setShowChapters(true)}
+              style={styles.topIcon}
+            >
+              <List size={22} color={colors.ink} />
+            </Pressable>
+          </View>
         </View>
-      </View>
+      )}
 
-      {/* In-Book Search Bar */}
-      {showSearch && (
+      {/* Sub-toolbar for Read tab inside Listen UI */}
+      {readerMode === 'audiobook' && listenTab === 'read' && (
+        <View
+          style={[
+            styles.listenReadToolbar,
+            { backgroundColor: colors.surface, borderBottomColor: colors.border },
+          ]}
+        >
+          <View style={styles.listenReadMeta}>
+            <Text style={[styles.listenReadTitle, { color: colors.ink }]} numberOfLines={1}>
+              {currentChapter?.title ?? book?.title ?? 'Chapter'}
+            </Text>
+            {saveStatus ? (
+              <Text style={[styles.listenReadSaved, { color: colors.inkMuted }]}>
+                · {saveStatus}
+              </Text>
+            ) : null}
+          </View>
+          <View style={styles.topActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                activeSentenceBookmarked ? 'Remove bookmark' : 'Bookmark this sentence'
+              }
+              onPress={handleBookmarkActiveSentence}
+              style={styles.topIcon}
+            >
+              <Bookmark
+                size={20}
+                color={activeSentenceBookmarked ? colors.listen : colors.ink}
+                fill={activeSentenceBookmarked ? colors.listen : 'transparent'}
+              />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Search in chapter"
+              onPress={() => setShowSearch(v => !v)}
+              style={styles.topIcon}
+            >
+              <Search size={20} color={colors.ink} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Appearance settings"
+              onPress={() => setShowAppearance(true)}
+              style={styles.topIcon}
+            >
+              <Type size={20} color={colors.ink} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Chapters"
+              onPress={() => setShowChapters(true)}
+              style={styles.topIcon}
+            >
+              <List size={20} color={colors.ink} />
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* YouTube Music-style Listen Tab */}
+      {isListenPlayerTab && (
+        <ListenPlayerView
+          caption={isShortIntroInPlayer ? undefined : caption}
+          onlineVoice={originalSelected ? 'Original' : onlineVoice}
+          book={book}
+          chapterTitle={isShortIntroInPlayer ? 'Short Intro' : currentChapter?.title ?? 'Chapter'}
+          activeSentenceIndex={isShortIntroInPlayer ? playerState.sentenceIndex : activeSentenceIndex}
+          totalSentences={
+            isShortIntroInPlayer
+              ? Math.max(1, playerState.totalSentences)
+              : listenTotalSentences
+          }
+          positionMs={listenDisplayPositionMs}
+          durationMs={listenDisplayDurationMs}
+          isCurrentBookPlaying={isAudioSessionActive}
+          isPlaying={isPlaying}
+          isBuffering={isBuffering}
+          playerState={isAudioSessionActive || !bookVoice ? playerState : {...playerState, ...bookVoice}}
+          isBookmarked={activeSentenceBookmarked}
+          chapterPrepProgress={chapterPrepProgress}
+          hasPrevChapter={currentChapterIndex > 0}
+          hasNextChapter={currentChapterIndex < chapters.length - 1}
+          introPlan={introPlan}
+          isAtIntroSection={isAtIntroSection}
+          onPlayPause={handleListenPlayPause}
+          onSkipBack10s={() => handleSkipSeconds(-10)}
+          onSkipForward10s={() => handleSkipSeconds(10)}
+          onPrevChapter={() => handleSwitchChapter(currentChapterIndex - 1, true)}
+          onNextChapter={() => handleSwitchChapter(currentChapterIndex + 1, true)}
+          onSeekMs={handleSeekChapterTimeMs}
+          onToggleBookmark={handleBookmarkActiveSentence}
+          onOpenVoicePicker={() => setShowVoicePicker(true)}
+          onOpenChapters={() => setShowChapters(true)}
+          onSetSpeed={async speed => {
+            const result = await setSpeed(speed, bookId);
+            setBookVoice(current => current ? {...current, speed} : null);
+            return result;
+          }}
+          onSetSleepTimer={setSleepTimer}
+          onCancelChapterPrep={handleCancelChapterAudio}
+          onListenShortIntro={handleListenShortIntro}
+          onSkipIntroToStory={handleSkipIntroToStory}
+          onOpenIntroOptions={() => setShowAudioIntroModal(true)}
+        />
+      )}
+
+      {/* Read View (used in Read mode OR Read tab inside Listen UI) */}
+      {showReadContent && (
+        <>
+          {/* In-Book Search Bar */}
+          {showSearch && (
         <View
           style={[
             styles.searchBar,
@@ -1082,7 +2186,7 @@ export function ReaderScreen() {
         )}
 
       {/* Reader Content */}
-      <FlatList<ChapterPage['blocks'][number]>
+      <FlatList<DisplayBlock>
         ref={listRef}
         data={displayBlocks}
         keyExtractor={item => item.id}
@@ -1092,7 +2196,10 @@ export function ReaderScreen() {
             ? styles.readModePadding
             : styles.audioModePadding,
         ]}
-        onScrollBeginDrag={handleScrollBeginDrag}
+        onScrollBeginDrag={() => {
+          if (focusMode && readerMode === 'read') setControlsHidden(true);
+          handleScrollBeginDrag();
+        }}
         onScrollToIndexFailed={info => {
           listRef.current?.scrollToOffset({
             offset: info.averageItemLength * info.index,
@@ -1109,7 +2216,7 @@ export function ReaderScreen() {
                     {chapterTag}
                   </Text>
                 ) : null}
-                <Text style={[styles.chapterHeading, { color: colors.ink }]}>
+                <Text style={[styles.chapterHeading, { color: colors.ink, fontFamily: readerFontFamily }]}>
                   {chapterTitle || currentChapter?.title}
                 </Text>
                 {readerMode === 'audiobook' &&
@@ -1184,10 +2291,8 @@ export function ReaderScreen() {
               <Text
                 style={[
                   isHeading ? styles.headingBlock : styles.paragraphBlock,
-                  preferences.fontFamily === 'serif'
-                    ? styles.serifFont
-                    : styles.sansFont,
                   {
+                    fontFamily: readerFontFamily,
                     fontSize: isHeading
                       ? preferences.fontSize + 4
                       : preferences.fontSize,
@@ -1201,9 +2306,11 @@ export function ReaderScreen() {
                 ]}
               >
                 {block.sentences && block.sentences.length > 0
-                  ? block.sentences.map((sentence: ChapterPage['blocks'][number]['sentences'][number]) => {
+                  ? block.sentences.map(sentence => {
                       const isPlayingSentence =
-                        isNarrationActive && sentence.index === playerState.sentenceIndex;
+                        readerMode === 'audiobook' &&
+                        isNarrationActive &&
+                        sentence.index === playerState.sentenceIndex;
                       const isActive = sentence.index === activeSentenceIndex;
                       const isMatchingSearch = matchingSentenceIndices.has(
                         sentence.index,
@@ -1257,11 +2364,11 @@ export function ReaderScreen() {
                             hasNote && styles.notedSentence,
                           ]}
                         >
-                          {cleanDisplayText(sentence.text).trim()}{' '}
+                          {sentence.displayText}{' '}
                         </Text>
                       );
                     })
-                  : cleanDisplayText(block.text)}
+                  : block.displayText}
               </Text>
             </View>
           );
@@ -1274,39 +2381,42 @@ export function ReaderScreen() {
                   <AppButton
                     label="Previous page"
                     variant="secondary"
-                    onPress={() => setOffset(Math.max(0, page.offset - 24))}
+                    onPress={() => handleTurnPage(Math.max(0, page.offset - 24))}
                   />
                 ) : currentChapterIndex > 0 ? (
                   <AppButton
                     label="Previous chapter"
                     variant="secondary"
-                    onPress={() => {
-                      setCurrentChapterIndex(v => v - 1);
-                      setOffset(0);
-                    }}
+                    onPress={() =>
+                      handleSwitchChapter(
+                        currentChapterIndex - 1,
+                        readerMode === 'audiobook',
+                      )
+                    }
                   />
                 ) : null}
 
                 <Text style={[styles.pageIndicator, { color: colors.inkMuted }]}>
-                  Blocks {page.offset + 1}–
-                  {Math.min(page.offset + page.blocks.length, page.totalBlocks)} of{' '}
-                  {page.totalBlocks}
+                  Page {Math.floor(page.offset / 24) + 1} of{' '}
+                  {Math.max(1, Math.ceil(page.totalBlocks / 24))}
                 </Text>
 
                 {page.nextOffset !== null ? (
                   <AppButton
                     label="Next page"
                     variant="secondary"
-                    onPress={() => setOffset(page.nextOffset ?? page.offset + 24)}
+                    onPress={() => handleTurnPage(page.nextOffset ?? page.offset + 24)}
                   />
                 ) : currentChapterIndex < chapters.length - 1 ? (
                   <AppButton
                     label="Next chapter"
                     variant="secondary"
-                    onPress={() => {
-                      setCurrentChapterIndex(v => v + 1);
-                      setOffset(0);
-                    }}
+                    onPress={() =>
+                      handleSwitchChapter(
+                        currentChapterIndex + 1,
+                        readerMode === 'audiobook',
+                      )
+                    }
                   />
                 ) : null}
               </View>
@@ -1333,28 +2443,26 @@ export function ReaderScreen() {
       {/* Reader Bottom Player Bar */}
       {currentChapter && readerMode === 'audiobook' && (
         <ReaderPlayerBar
+          displayVoice={originalSelected ? 'Original' : onlineVoice ? onlineVoice.slice(6, -6) : !isAudioSessionActive && bookVoice ? bookVoice.voiceId.slice(3, 4).toUpperCase() + bookVoice.voiceId.slice(4) : undefined}
+          displaySpeed={!isAudioSessionActive ? bookVoice?.speed : undefined}
           bookId={bookId}
           chapterId={currentChapter.id}
           chapterTitle={currentChapter.title}
           bookTitle={book?.title}
           activeSentenceIndex={activeSentenceIndex}
-          totalSentences={
-            chapterAudioStatus?.totalSegments ||
-            (page?.blocks.reduce((acc, b) => acc + (b.sentences?.length || 0), 0) || 1)
-          }
+          totalSentences={listenTotalSentences}
           pageSize={currentPageSentenceCount}
           onOpenVoicePicker={() => setShowVoicePicker(true)}
           hasPrevChapter={currentChapterIndex > 0}
           hasNextChapter={currentChapterIndex < chapters.length - 1}
-          onPrevChapter={() => {
-            setCurrentChapterIndex(v => v - 1);
-            setOffset(0);
-          }}
-          onNextChapter={() => {
-            setCurrentChapterIndex(v => v + 1);
-            setOffset(0);
-          }}
+          onPrevChapter={() => handleSwitchChapter(currentChapterIndex - 1, true)}
+          onNextChapter={() => handleSwitchChapter(currentChapterIndex + 1, true)}
+          onStepSentence={handleStepSentence}
+          onStepSeconds={handleSkipSeconds}
+          onSyncToNarration={handleClearScrollAway}
         />
+      )}
+        </>
       )}
 
       {/* Sentence Action Modal */}
@@ -1475,65 +2583,71 @@ export function ReaderScreen() {
 
             {/* Actions Grid */}
             <View style={styles.sheetActionsGrid}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Play continuous narration from here"
-                onPress={async () => {
-                  if (selectedSentence && currentChapter) {
-                    setShowSentenceModal(false);
-                    setReaderMode('audiobook');
-                    await play(
-                      bookId,
-                      currentChapter.id,
-                      selectedSentence.index,
-                      undefined,
-                      undefined,
-                      undefined,
-                      currentPageSentenceCount,
-                    );
-                  }
-                }}
-                style={[
-                  styles.sheetActionItem,
-                  {
-                    backgroundColor: colors.listenSoft,
-                    borderColor: colors.listen,
-                  },
-                ]}
-              >
-                <Play size={20} color={colors.listen} fill={colors.listen} />
-                <Text style={[styles.sheetActionLabel, playActionLabelStyle]}>
-                  Play
-                </Text>
-              </Pressable>
+              {readerMode === 'audiobook' && (
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Play continuous narration from here"
+                    onPress={async () => {
+                      if (selectedSentence && currentChapter) {
+                        setShowSentenceModal(false);
+                        handleClearScrollAway();
+                        setListenTab('read');
+                        setReaderMode('audiobook');
+                        await play(
+                          bookId,
+                          currentChapter.id,
+                          selectedSentence.index,
+                          undefined,
+                          undefined,
+                          undefined,
+                          currentPageSentenceCount,
+                        );
+                      }
+                    }}
+                    style={[
+                      styles.sheetActionItem,
+                      {
+                        backgroundColor: colors.listenSoft,
+                        borderColor: colors.listen,
+                      },
+                    ]}
+                  >
+                    <Play size={20} color={colors.listen} fill={colors.listen} />
+                    <Text style={[styles.sheetActionLabel, playActionLabelStyle]}>
+                      Play
+                    </Text>
+                  </Pressable>
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Listen to sentence"
-                disabled={isListeningSentence}
-                onPress={handleListenSentence}
-                style={[
-                  styles.sheetActionItem,
-                  {
-                    backgroundColor: colors.canvas,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                {isListeningSentence ? (
-                  <ActivityIndicator size="small" color={colors.listen} />
-                ) : (
-                  <Volume2 size={20} color={colors.listen} />
-                )}
-                <Text
-                  style={[
-                    styles.sheetActionLabel,
-                    { color: colors.listen },
-                  ]}
-                >
-                  {isListeningSentence ? 'Generating…' : 'Listen'}
-                </Text>
-              </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Listen to sentence"
+                    disabled={isListeningSentence}
+                    onPress={handleListenSentence}
+                    style={[
+                      styles.sheetActionItem,
+                      {
+                        backgroundColor: colors.canvas,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    {isListeningSentence ? (
+                      <ActivityIndicator size="small" color={colors.listen} />
+                    ) : (
+                      <Volume2 size={20} color={colors.listen} />
+                    )}
+                    <Text
+                      style={[
+                        styles.sheetActionLabel,
+                        { color: colors.listen },
+                      ]}
+                    >
+                      {isListeningSentence ? 'Generating…' : 'Listen'}
+                    </Text>
+                  </Pressable>
+                </>
+              )}
 
               <Pressable
                 accessibilityRole="button"
@@ -1716,9 +2830,8 @@ export function ReaderScreen() {
                   accessibilityRole="button"
                   accessibilityLabel={`Chapter ${index + 1}: ${item.title}`}
                   onPress={() => {
-                    setCurrentChapterIndex(index);
-                    setOffset(0);
                     setShowChapters(false);
+                    handleSwitchChapter(index, readerMode === 'audiobook');
                   }}
                   style={[
                     styles.tocItem,
@@ -1791,66 +2904,20 @@ export function ReaderScreen() {
               </Pressable>
             </View>
 
+            {readerMode === 'read' && <Pressable accessibilityRole="switch" accessibilityState={{checked: focusMode}}
+              onPress={toggleFocus} style={styles.prefRow}>
+              <Text style={[styles.prefLabel, {color: colors.ink}]}>Auto-hide reading controls</Text>
+              <Text style={{color: colors.brand, fontWeight: '600'}}>{focusMode ? 'On' : 'Off'}</Text>
+            </Pressable>}
             {/* Font Family Selection */}
-            <View style={styles.prefRow}>
-              <Text style={[styles.prefLabel, { color: colors.ink }]}>
-                Font Family
+            <View style={styles.fontSection}>
+              <Text style={[styles.fontSectionLabel, { color: colors.inkMuted }]}>
+                FONT
               </Text>
-              <View style={styles.toggleGroup}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Serif font"
-                  onPress={() => updateFontFamily('serif')}
-                  style={[
-                    styles.toggleBtn,
-                    preferences.fontFamily === 'serif' && {
-                      backgroundColor: colors.brand,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.toggleBtnText,
-                      styles.serifFont,
-                      {
-                        color:
-                          preferences.fontFamily === 'serif'
-                            ? colors.white
-                            : colors.ink,
-                      },
-                    ]}
-                  >
-                    Serif
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Sans font"
-                  onPress={() => updateFontFamily('sans')}
-                  style={[
-                    styles.toggleBtn,
-                    preferences.fontFamily === 'sans' && {
-                      backgroundColor: colors.brand,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.toggleBtnText,
-                      styles.sansFont,
-                      {
-                        color:
-                          preferences.fontFamily === 'sans'
-                            ? colors.white
-                            : colors.ink,
-                      },
-                    ]}
-                  >
-                    Sans
-                  </Text>
-                </Pressable>
-              </View>
+              <ReaderFontPicker
+                value={preferences.fontFamily}
+                onChange={updateFontFamily}
+              />
             </View>
 
             {/* Font Size Controls */}
@@ -1991,13 +3058,47 @@ export function ReaderScreen() {
       </Modal>
 
       {/* Voice and Narration Picker Modal */}
-      <VoicePickerModal
-        visible={showVoicePicker}
-        onClose={() => {
-          setShowVoicePicker(false);
-          refreshAudioStatus();
-        }}
-      />
+      {readerMode === 'audiobook' && (
+        <VoicePickerModal
+          visible={showVoicePicker}
+          bookId={bookId}
+          originalSelected={originalSelected}
+          onChangeSource={originalAvailable ? async original => {
+            try {
+              await narrationPlayerService.setOriginalNarration(bookId, original);
+              setBook(current => current ? {...current, preferOriginal: original} : current);
+            } catch { Alert.alert('Unable to change audio source'); }
+          } : undefined}
+          previewText={caption || page?.blocks.find(b => b.kind === 'paragraph')?.text}
+          onSpeechChange={() => {
+            if (isAudioSessionActive) stop();
+            refreshSpeech();
+            refreshAudioStatus();
+          }}
+          onVoiceChanged={prefs => {
+            setBookVoice(prefs);
+            refreshAudioStatus();
+          }}
+          onClose={() => {
+            setShowVoicePicker(false);
+            refreshSpeech();
+            refreshAudioStatus();
+          }}
+        />
+      )}
+
+      {introPlan?.hasIntro && (
+        <AudioIntroModal
+          visible={showAudioIntroModal}
+          bookTitle={book?.title ?? 'this book'}
+          introPlan={introPlan}
+          firstChapterTitle={chapters[0]?.title ?? 'Beginning'}
+          onListenShortIntro={handleListenShortIntro}
+          onSkipToStory={handleSkipIntroToStory}
+          onPlayFromStart={handlePlayFromBeginning}
+          onClose={() => setShowAudioIntroModal(false)}
+        />
+      )}
     </SafeAreaView>
   );
 }
@@ -2027,6 +3128,64 @@ const styles = StyleSheet.create({
   bookTitle: { fontSize: 13, fontWeight: '700', letterSpacing: 0.1, textAlign: 'center' },
   chapterLabel: { fontSize: 11, marginTop: 1, textAlign: 'center' },
   topActions: { flexDirection: 'row', alignItems: 'center', gap: 2 },
+  listenTabsCenter: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  listenTabPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: radius.pill,
+    padding: 3,
+    gap: 2,
+  },
+  listenTabItem: {
+    paddingHorizontal: 18,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    minWidth: 74,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  listenTabItemActive: {
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.12,
+    shadowRadius: 3,
+    elevation: 2,
+  },
+  listenTabLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  topBarSpacer: {
+    width: 38,
+  },
+  listenReadToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingLeft: spacing.md,
+    paddingRight: spacing.xs,
+    paddingVertical: 4,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  listenReadMeta: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginRight: spacing.xs,
+  },
+  listenReadTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  listenReadSaved: {
+    fontSize: 12,
+    marginLeft: 4,
+  },
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2222,14 +3381,20 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   stepperValue: { fontSize: 15, fontWeight: '700', minWidth: 54, textAlign: 'center' },
-  contentList: { paddingHorizontal: 22, paddingTop: spacing.md },
+  contentList: {
+    paddingHorizontal: 22,
+    paddingTop: spacing.md,
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
+  },
   readModePadding: { paddingBottom: 50 },
   audioModePadding: { paddingBottom: 130 },
   selectedColorCircle: { borderWidth: 2.5 },
   currentTocTitle: { fontWeight: '700' },
   regularTocTitle: { fontWeight: '400' },
-  serifFont: { fontFamily: 'serif' },
-  sansFont: { fontFamily: 'sans-serif' },
+  fontSection: { gap: spacing.xs },
+  fontSectionLabel: { fontSize: 11, fontWeight: '800', letterSpacing: 1.1 },
   disabledButton: { opacity: 0.4 },
   audioStatusRow: {
     flexDirection: 'row',

@@ -10,9 +10,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
-import kotlin.random.Random
+import kotlin.math.sqrt
+import com.aireader.narration.AudioPostProcessor
 
 internal data class GeneratedSpeech(
   val samples: FloatArray,
@@ -20,25 +22,42 @@ internal data class GeneratedSpeech(
   val generationMillis: Long,
 )
 
-internal class KokoroOnnxEngine(private val store: ModelPackStore) : AutoCloseable {
+internal class KokoroOnnxEngine(
+  private val store: ModelPackStore,
+  @Volatile private var intraOpThreads: Int = DEFAULT_THREADS,
+) : AutoCloseable {
   companion object {
     const val SAMPLE_RATE = 24_000
     const val STYLE_DIM = 256
     private const val DEFAULT_VOICE = "af_heart"
+    const val DEFAULT_THREADS = 3
   }
 
   private val env = OrtEnvironment.getEnvironment("ai-book-reader-kokoro")
   private var session: OrtSession? = null
   private var tokenizer: KokoroTokenizer? = null
+  private var loadedIntraOpThreads = 0
   private val voiceStyles = ConcurrentHashMap<String, FloatArray>()
 
   @Volatile private var isCancelled = false
   @Volatile private var isClosing = false
 
   @Synchronized
+  fun updateThreadCount(threads: Int) {
+    intraOpThreads = threads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+  }
+
+  @Synchronized
   fun load(onProgress: (Double, String) -> Unit = { _, _ -> }) {
-    if (session != null && tokenizer != null) return
+    val numThreads = intraOpThreads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+    if (session != null && tokenizer != null && loadedIntraOpThreads == numThreads) return
     isClosing = false
+    if (session != null && loadedIntraOpThreads != numThreads) {
+      try {
+        session?.close()
+      } catch (_: Exception) {}
+      session = null
+    }
 
     onProgress(0.1, "Initializing Kokoro offline neural engine")
     val modelFile = store.modelFile("kokoro-v1.0.onnx")
@@ -46,7 +65,6 @@ internal class KokoroOnnxEngine(private val store: ModelPackStore) : AutoCloseab
       "Kokoro voice model must be installed before running."
     }
 
-    val numThreads = 4.coerceAtMost(Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
     val options = OrtSession.SessionOptions().apply {
       setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
       setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
@@ -58,6 +76,7 @@ internal class KokoroOnnxEngine(private val store: ModelPackStore) : AutoCloseab
 
     try {
       session = env.createSession(modelFile.absolutePath, options)
+      loadedIntraOpThreads = numThreads
     } finally {
       options.close()
     }
@@ -148,49 +167,76 @@ internal class KokoroOnnxEngine(private val store: ModelPackStore) : AutoCloseab
     return floats
   }
 
-  /**
-   * Retrieves or computes a high-fidelity 256-dimensional style embedding vector for the requested voice.
-   */
-  fun getStyleVector(voiceId: String, tokenCount: Int = 0): FloatArray {
+  private fun rawVoiceSlice(voiceId: String, phonemeCount: Int): FloatArray {
     val existing = voiceStyles[voiceId]
     if (existing != null && existing.size >= STYLE_DIM) {
       val sliceCount = existing.size / STYLE_DIM
-      val sliceIndex = tokenCount.coerceIn(0, sliceCount - 1)
+      val sliceIndex = phonemeCount.coerceIn(0, sliceCount - 1)
       val start = sliceIndex * STYLE_DIM
       return existing.copyOfRange(start, start + STYLE_DIM)
     }
 
-    return voiceStyles.computeIfAbsent(voiceId) { id ->
-      // Generate deterministic acoustic style prior with male/female pitch & timbre distinction
-      val rng = Random(id.hashCode())
-      val raw = FloatArray(STYLE_DIM) { (rng.nextDouble() * 2.0 - 1.0).toFloat() }
-      val isMale = id.startsWith("am_") || id.startsWith("bm_")
-      val isBritish = id.startsWith("bf_") || id.startsWith("bm_")
+    error("The selected narrator is missing. Download the voice pack again.")
+  }
 
-      for (i in 0 until STYLE_DIM) {
-        if (isMale) {
-          // Deeper resonance, lower fundamental frequency
-          if (i < 64) raw[i] = -kotlin.math.abs(raw[i]) * 1.6f
-        } else {
-          // Brighter resonance, higher fundamental frequency
-          if (i < 64) raw[i] = kotlin.math.abs(raw[i]) * 1.6f
-        }
-        if (isBritish && i in 64..128) {
-          raw[i] = raw[i] * 1.25f
-        }
-      }
-
-      var normSq = 0.0f
-      for (v in raw) normSq += v * v
-      val invNorm = 1.0f / kotlin.math.sqrt(normSq.coerceAtLeast(1e-6f))
-      FloatArray(STYLE_DIM) { raw[it] * invNorm }
+  /**
+   * Computes an expressive, smoothly blended 256-dim style vector calibrated by phoneme count.
+   * Preserves original embedding magnitude while tuning emotional expressivity or vocal warmth.
+   */
+  fun getStyleVector(
+    voiceId: String,
+    phonemeCount: Int = 0,
+    blendVoiceId: String? = null,
+    blendWeight: Float = 0f,
+    expression: String = "natural",
+  ): FloatArray {
+    val primary = rawVoiceSlice(voiceId, phonemeCount)
+    val base = if (!blendVoiceId.isNullOrBlank() && blendVoiceId != voiceId && blendWeight > 0.01f) {
+      val secondary = rawVoiceSlice(blendVoiceId, phonemeCount)
+      val w = blendWeight.coerceIn(0f, 0.5f)
+      val oneMinusW = 1f - w
+      FloatArray(STYLE_DIM) { i -> primary[i] * oneMinusW + secondary[i] * w }
+    } else {
+      primary.copyOf()
     }
+
+    val varianceScale = when (expression.lowercase(Locale.ROOT)) {
+      "calm" -> 0.90f
+      "expressive" -> 1.12f
+      else -> 1.0f
+    }
+    if (varianceScale == 1.0f) return base
+
+    // Scale acoustic variance slightly around mean while keeping vector norm unchanged
+    var origNormSq = 0.0
+    var sum = 0.0
+    for (v in base) {
+      origNormSq += v * v
+      sum += v
+    }
+    val mean = (sum / STYLE_DIM).toFloat()
+    var modNormSq = 0.0
+    for (i in base.indices) {
+      val shifted = mean + (base[i] - mean) * varianceScale
+      base[i] = shifted
+      modNormSq += shifted * shifted
+    }
+    if (origNormSq > 1e-8 && modNormSq > 1e-8) {
+      val rescale = sqrt(origNormSq / modNormSq).toFloat()
+      for (i in base.indices) {
+        base[i] *= rescale
+      }
+    }
+    return base
   }
 
   fun generate(
     text: String,
     voiceId: String = DEFAULT_VOICE,
     speed: Float = 1.0f,
+    blendVoiceId: String? = null,
+    blendWeight: Float = 0f,
+    expression: String = "natural",
     isCancelled: () -> Boolean = { false },
     onProgress: (Double, String) -> Unit = { _, _ -> },
   ): GeneratedSpeech {
@@ -205,18 +251,52 @@ internal class KokoroOnnxEngine(private val store: ModelPackStore) : AutoCloseab
     val sess = session ?: throw IllegalStateException("Kokoro ONNX session not loaded")
     val tok = tokenizer ?: throw IllegalStateException("Kokoro tokenizer not loaded")
 
-    val tokens = tok.encode(text)
-    val styleVector = getStyleVector(voiceId, tokens.size)
-    val clampedSpeed = speed.coerceIn(0.5f, 2.0f)
+    val chunks = tok.encodeChunks(text, british = voiceId.startsWith("b"))
+    val pieces = ArrayList<FloatArray>()
+    for ((index, chunk) in chunks.withIndex()) {
+      if (isCancelled() || this.isCancelled || isClosing) throw InterruptedException("Narration stopped")
+      val piece = render(sess, chunk, voiceId, speed, blendVoiceId, blendWeight, expression, isCancelled)
+      if (chunks.size == 1) pieces.add(piece) else {
+        val trimmed = AudioPostProcessor.trimSilence(piece)
+        AudioPostProcessor.applyEdgeFades(trimmed, fadeInMs = 4, fadeOutMs = 6)
+        pieces.add(trimmed)
+        if (index < chunks.lastIndex) {
+          val pause = if (chunk[chunk.lastIndex - 1] in 1L..10L) 120 else 30
+          pieces.add(FloatArray(SAMPLE_RATE * pause / 1000))
+        }
+      }
+      onProgress(0.55 + 0.4 * (index + 1) / chunks.size, "Preparing narration")
+    }
+    val samples = if (pieces.size == 1) pieces.first() else FloatArray(pieces.sumOf { it.size }).also { out ->
+      var offset = 0
+      for (piece in pieces) {
+        piece.copyInto(out, offset)
+        offset += piece.size
+      }
+    }
+    return GeneratedSpeech(samples, chunks.sumOf { it.size }, System.currentTimeMillis() - started)
+  }
 
-    onProgress(0.7, "Synthesizing voice with Kokoro-82M")
+  private fun render(
+    sess: OrtSession, tokens: LongArray, voiceId: String, speed: Float,
+    blendVoiceId: String?, blendWeight: Float, expression: String, isCancelled: () -> Boolean,
+  ): FloatArray {
+    val phonemeCount = (tokens.size - 2).coerceAtLeast(0)
+    val styleVector = getStyleVector(
+      voiceId = voiceId,
+      phonemeCount = phonemeCount,
+      blendVoiceId = blendVoiceId,
+      blendWeight = blendWeight,
+      expression = expression,
+    )
+    val clampedSpeed = speed.coerceIn(0.75f, 1.35f)
 
-    // Determine input tensor names dynamically from the model graph
+
+
     val inputNames = sess.inputNames
     val tokenInputName = if (inputNames.contains("input_ids")) "input_ids" else "tokens"
     val styleInputName = if (inputNames.contains("style")) "style" else "ref_s"
 
-    // Construct ONNX input tensors
     val tokenBuffer = LongBuffer.wrap(tokens)
     val tokenTensor = OnnxTensor.createTensor(env, tokenBuffer, longArrayOf(1, tokens.size.toLong()))
 
@@ -261,12 +341,7 @@ internal class KokoroOnnxEngine(private val store: ModelPackStore) : AutoCloseab
         val samples = FloatArray(floatBuffer.remaining())
         floatBuffer.get(samples)
 
-        val durationMillis = System.currentTimeMillis() - started
-        return GeneratedSpeech(
-          samples = samples,
-          generatedTokens = tokens.size,
-          generationMillis = durationMillis,
-        )
+        return samples
       }
     } finally {
       tokenTensor.close()
